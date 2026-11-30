@@ -257,6 +257,7 @@ mutation {
 Limitaciones:
 
 - El pedido muestra «Reembolsado» en una **transacción aparte** y sigue figurando como cobrado en total.
+  Andrés decidió el 2026-11-30 (B-2688) que se anote así y descartó descontarlo del cobro: no requiere desarrollo.
 - La transacción de Wompi queda intacta (con el intento de reembolso fallido en su historial).
 - La firma de la mutación se comprobó contra el esquema del fork (`stable/3.23`); **no se ha probado contra un
   Saleor en marcha**.
