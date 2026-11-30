@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import type { FastifyRequest, FastifyReply } from 'fastify'
 import { verifySaleorWebhook, SaleorWebhookError, crearPlazo } from '@licona/webhook-utils'
-import { wompiClient } from '../lib/wompi-client.js'
+import { wompiClient, type WompiClient } from '../lib/wompi-client.js'
 import { copToCents } from '../lib/money.js'
 import { camposDeCorrelacion } from '../lib/correlacion.js'
-import { esRechazoDefinitivo, motivoDeRechazo } from '../lib/wompi-error.js'
+import { esRechazoDefinitivo, mensajeDeRechazoReembolso, WompiHttpError } from '../lib/wompi-error.js'
+import { clasificarMedio, mensajeMedioNoReembolsable, type MedioConsultado } from '../lib/medio-reembolsable.js'
 import { PLAZO_GLOBAL_MS } from '../lib/plazo.js'
 import { SEPARADOR_REEMBOLSO_SIN_ID } from '../lib/referencia-reembolso.js'
 
@@ -22,8 +23,37 @@ const esPendiente = (status: string | undefined): boolean => status === 'PENDING
 
 export { PLAZO_GLOBAL_MS }
 
-/** Mensaje genérico hacia Saleor; en un 4xx de validación se le añade el texto de Wompi (B-2524). El resto del error va solo al log. */
-const MENSAJE_RECHAZO = 'Wompi rechazó la solicitud de reembolso'
+/** Tope propio de la consulta previa del medio de pago (B-2686): deja plazo para crear y sondear el reembolso. */
+const TOPE_CONSULTA_MS = 4000
+
+/**
+ * Consulta el medio de pago antes de reembolsar (B-2686). Es una ayuda: si falla (timeout, 5xx, 404, forma rara)
+ * se responde `desconocido` y el reembolso se intenta como siempre. Al log van solo campos saneados; del error,
+ * solo su nombre y status (un fallo de parseo cita el cuerpo, que trae datos del comprador).
+ */
+async function consultarMedio(
+  cliente: WompiClient,
+  pspReference: string,
+  plazo: AbortSignal,
+  log: FastifyRequest['log'],
+): Promise<MedioConsultado> {
+  try {
+    const senal = AbortSignal.any([plazo, AbortSignal.timeout(TOPE_CONSULTA_MS)])
+    const consulta = clasificarMedio(await cliente.getTransaction(pspReference, senal), pspReference)
+    const { medio, tipoTarjeta, desembolsada } = consulta
+    log.info({ medio, tipoTarjeta, desembolsada }, 'Medio de pago consultado antes del reembolso')
+    return consulta
+  } catch (error) {
+    log.warn(
+      {
+        motivo: error instanceof Error ? error.name : typeof error,
+        status: error instanceof WompiHttpError ? error.status : undefined,
+      },
+      'No se pudo consultar el medio de pago; se intenta el reembolso',
+    )
+    return { veredicto: 'desconocido', desembolsada: false }
+  }
+}
 
 export async function transactionRefundHandler(req: FastifyRequest, reply: FastifyReply) {
   // El plazo global cuenta desde la llegada de la petición: Saleor ya está contando sus 18 s, y la
@@ -57,14 +87,25 @@ export async function transactionRefundHandler(req: FastifyRequest, reply: Fasti
   // Id del reembolso en Wompi, en cuanto se conoce: si algo falla después, el
   // reembolso YA existe y ese id es el pspReference de la respuesta no final.
   let refundId: string | undefined
-  // Una sola señal (`plazo.signal`) para todas las llamadas a Wompi: cada una usa, de hecho, el tiempo
-  // restante. El temporizador nace al leerla por primera vez (los return tempranos de arriba no dejan
+  // Solo con evidencia de la consulta previa: decide cómo se traduce un 422 (B-2686).
+  let creditoConfirmado = false
+  // Una sola señal (`plazo.signal`) para todas las llamadas a Wompi (la consulta previa usa una derivada con
+  // tope propio): cada una usa, de hecho, el tiempo restante. El temporizador nace al leerla por primera vez (los return tempranos de arriba no dejan
   // nada vivo) y el `finally` de abajo lo limpia en todos los caminos posteriores.
   try {
     // Si la verificación ya consumió todo el plazo NO se llama a Wompi: antes de crear no hay nada creado,
     // y se responde por el camino no final de B-1071 (sin `result`, referencia sin-id), nunca REFUND_FAILURE.
     if (plazo.restanteMs() <= 0) throw new Error('Plazo global agotado antes de crear el reembolso')
     const cliente = wompiClient()
+    const consulta = await consultarMedio(cliente, transaction.pspReference, plazo.signal, log)
+    if (plazo.restanteMs() <= 0) throw new Error('Plazo global agotado antes de crear el reembolso')
+    // Wompi solo reembolsa por API tarjetas de crédito (B-2686): fallo cierto, sin pedir nada. Misma forma que
+    // un rechazo al crear (sin `pspReference`): no hay reembolso en Wompi.
+    if (consulta.veredicto === 'no_reembolsable') {
+      log.warn({ medio: consulta.medio, amount: action.amount }, 'Medio sin reembolso por API: no se pide a Wompi')
+      return reply.send({ result: 'REFUND_FAILURE', amount: action.amount, message: mensajeMedioNoReembolsable(consulta) })
+    }
+    creditoConfirmado = consulta.veredicto === 'credito'
     let refund = await cliente.refundTransaction(transaction.pspReference, copToCents(action.amount), plazo.signal)
     // Una respuesta sin `id` es id desconocido, no la cadena "undefined".
     if (refund.id != null) refundId = String(refund.id)
@@ -110,11 +151,10 @@ export async function transactionRefundHandler(req: FastifyRequest, reply: Fasti
     // Es la única vía hacia REFUND_FAILURE desde el catch.
     if (!refundId && esRechazoDefinitivo(error)) {
       log.error({ err: error, status: error.status, amount: action.amount }, 'Wompi rechazó crear el reembolso')
-      const motivo = motivoDeRechazo(error)
       return reply.send({
         result: 'REFUND_FAILURE',
         amount: action.amount,
-        message: motivo ? `${MENSAJE_RECHAZO}: ${motivo}` : MENSAJE_RECHAZO,
+        message: mensajeDeRechazoReembolso(error, creditoConfirmado),
       })
     }
     // B-1071: REFUND_FAILURE es final en Saleor. Un timeout, un fallo de red, un

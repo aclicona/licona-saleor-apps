@@ -101,6 +101,8 @@ const TABLA: Record<string, Entrada> = {
     handler: 'transactionRefundHandler',
     body: { transaction: TXN, action: ACTION },
     escenarios: [
+      // Consulta previa del medio de pago (B-2686): si se cuelga, se sigue con el POST.
+      { cuelga: /\/transactions\//, puedeExistirEnWompi: true },
       { cuelga: /\/refunds$/, puedeExistirEnWompi: true },
       // El reembolso ya existe en Wompi cuando se cuelga el sondeo.
       { cuelga: /\/refunds\//, puedeExistirEnWompi: true },

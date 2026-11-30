@@ -54,8 +54,17 @@ export interface WompiTransaction {
   currency: string
   payment_method_type: string
   redirect_url?: string
-  /** PSE/BANCOLOMBIA_TRANSFER: `extra.async_payment_url` solo aparece al consultar, segundos después de crear. Dato externo sin validar. */
-  payment_method?: { extra?: { async_payment_url?: unknown } }
+  /**
+   * PSE/BANCOLOMBIA_TRANSFER: `extra.async_payment_url` solo aparece al consultar, segundos después de crear.
+   * Tarjeta: `extra.card_type` (`CREDIT`/`DEBIT`) distingue crédito de débito (B-2686; campo tomado del plan, la
+   * página de reembolsos de Wompi no lo documenta). Datos externos sin validar.
+   */
+  payment_method?: { extra?: { async_payment_url?: unknown; card_type?: unknown } }
+  /**
+   * Desembolso de Wompi al comercio; `null` mientras no se liquida (visto en producción el 2026-11-25, B-2452).
+   * Dato externo sin validar: solo informativo.
+   */
+  disbursement?: unknown
   created_at?: string
   /**
    * Solo en `GET /transactions/{id}` (B-1097). Dato externo sin validar: leer SIEMPRE con `refundsEmbebidos`

@@ -1,0 +1,9 @@
+{
+  "evento": "TRANSACTION_REFUND_REQUESTED",
+  "caso": "fallo_medio_no_reembolsable",
+  "respuesta": {
+    "result": "REFUND_FAILURE",
+    "amount": 3000,
+    "message": "Wompi no reembolsa por API los pagos con PSE: solo los de tarjeta de crédito. No se pidió nada a Wompi ni se movió dinero. Devuelve el dinero al comprador por transferencia y regístralo en el pedido como devolución manual."
+  }
+}

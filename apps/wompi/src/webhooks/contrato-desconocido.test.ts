@@ -60,6 +60,8 @@ const TABLA: Record<string, Entrada> = {
     handler: transactionRefundHandler,
     body: { transaction: TXN, action: ACTION },
     escenarios: [
+      // Consulta previa del medio de pago (B-2686): su fallo no bloquea ni cierra el reembolso.
+      { falla: 'getTransaction', puedeExistirEnWompi: true },
       { falla: 'refundTransaction', puedeExistirEnWompi: true },
       // El reembolso ya existe en Wompi cuando falla el sondeo.
       { falla: 'getRefund', puedeExistirEnWompi: true },

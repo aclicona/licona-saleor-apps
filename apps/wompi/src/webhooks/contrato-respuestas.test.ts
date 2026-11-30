@@ -97,6 +97,7 @@ const CASOS: Caso[] = [
 
   { evento: 'TRANSACTION_REFUND_REQUESTED', caso: 'exito', handler: transactionRefundHandler, body: { transaction: TRANSACCION, action: ACCION }, cliente: { refundTransaction: () => Promise.resolve(reembolso('APPROVED')) } },
   { evento: 'TRANSACTION_REFUND_REQUESTED', caso: 'fallo_rechazo', handler: transactionRefundHandler, body: { transaction: TRANSACCION, action: ACCION }, cliente: { refundTransaction: () => Promise.reject(rechazo(422)) } },
+  { evento: 'TRANSACTION_REFUND_REQUESTED', caso: 'fallo_medio_no_reembolsable', handler: transactionRefundHandler, body: { transaction: TRANSACCION, action: ACCION }, cliente: { getTransaction: () => Promise.resolve({ ...txnWompi('APPROVED'), id: PSP, payment_method_type: 'PSE' }) } },
   { evento: 'TRANSACTION_REFUND_REQUESTED', caso: 'fallo_estado', handler: transactionRefundHandler, body: { transaction: TRANSACCION, action: ACCION }, cliente: { refundTransaction: () => Promise.resolve(reembolso('DECLINED', { status_message: 'Saldo insuficiente' })) } },
   { evento: 'TRANSACTION_REFUND_REQUESTED', caso: 'fallo_sin_psp', handler: transactionRefundHandler, body: { transaction: { ...TRANSACCION, pspReference: '' }, action: ACCION }, cliente: {} },
   { evento: 'TRANSACTION_REFUND_REQUESTED', caso: 'asincrono_pendiente', handler: transactionRefundHandler, body: { transaction: TRANSACCION, action: ACCION }, cliente: { refundTransaction: () => Promise.resolve(reembolso('PENDING')), getRefund: () => Promise.resolve(reembolso('PENDING')) } },

@@ -15,6 +15,17 @@ import { SEPARADOR_REEMBOLSO_SIN_ID, esReferenciaSinId } from '../lib/referencia
 
 const refundTransaction = vi.fn()
 const getRefund = vi.fn()
+const getTransaction = vi.fn()
+
+const PSP = '12084641-1791286722-99200'
+/** Transacción tal como la devuelve `GET /transactions/{psp}`; por defecto, tarjeta de crédito. */
+const txn = (extra: Record<string, unknown> = {}) => ({
+  id: PSP,
+  status: 'APPROVED',
+  payment_method_type: 'CARD',
+  payment_method: { extra: { card_type: 'CREDIT' } },
+  ...extra,
+})
 
 async function correr() {
   const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), child: vi.fn() }
@@ -51,14 +62,25 @@ const refund = (status: string, extra = {}) => ({
 beforeEach(() => {
   vi.useFakeTimers()
   vi.clearAllMocks()
+  getTransaction.mockResolvedValue(txn())
   vi.mocked(wompiClient).mockReturnValue({
     refundTransaction,
     getRefund,
+    getTransaction,
   } as unknown as ReturnType<typeof wompiClient>)
 })
 afterEach(() => {
   vi.useRealTimers()
 })
+
+const M2A =
+  'Wompi rechazó el reembolso: el pago todavía no admite reembolso. Lo habitual es que aún no esté liquidado (puede tardar hasta 3 días hábiles desde la compra). Reintenta más adelante. No se movió dinero. Texto de Wompi:'
+const M2B =
+  'Wompi rechazó el reembolso: el pago todavía no admite reembolso. Lo habitual es que aún no esté liquidado (puede tardar hasta 3 días hábiles desde la compra). Reintenta más adelante. Si se pagó con tarjeta débito, Wompi no lo reembolsa: haz una devolución manual. No se movió dinero. Texto de Wompi:'
+const M3 =
+  'Wompi rechazó el reembolso por el importe: supera lo que queda por reembolsar o ya hay un reembolso en curso para este pago. No se movió dinero. Texto de Wompi:'
+const M1 = (medio: string) =>
+  `Wompi no reembolsa por API los pagos con ${medio}: solo los de tarjeta de crédito. No se pidió nada a Wompi ni se movió dinero. Devuelve el dinero al comprador por transferencia y regístralo en el pedido como devolución manual.`
 
 const PREFIJO_SIN_ID = /^12084641-1791286722-99200:reembolso-sin-id:[0-9a-f-]{36}$/
 
@@ -145,7 +167,7 @@ describe('transactionRefundHandler — POST /refunds con sondeo (B-432)', () => 
     expect(payload).toEqual({
       result: 'REFUND_FAILURE',
       amount: 3000,
-      message: 'Wompi rechazó la solicitud de reembolso: transaction_id: La transacción no está aprobada',
+      message: `${M2A} transaction_id: La transacción no está aprobada`,
     })
     expect(JSON.stringify(payload)).not.toContain('secreto-interno')
   })
@@ -258,11 +280,13 @@ describe('transactionRefundHandler — plazo global bajo los 18 s de Saleor (B-1
     expect(getRefund).not.toHaveBeenCalled()
     expect(payload).toEqual({ pspReference: '30954' })
   })
-  it('todas las llamadas reciben la misma señal de plazo', async () => {
+  it('POST y sondeo reciben la misma señal de plazo; la consulta previa, una derivada (B-2686)', async () => {
     refundTransaction.mockResolvedValue(refund('PENDING'))
     getRefund.mockResolvedValue(refund('APPROVED'))
     await correr()
     expect(getRefund).toHaveBeenCalledWith('30954', refundTransaction.mock.calls[0][2])
+    expect(getTransaction).toHaveBeenCalledWith(PSP, expect.any(AbortSignal))
+    expect(getTransaction.mock.calls[0][1]).not.toBe(refundTransaction.mock.calls[0][2])
   })
   it('camino rápido: APPROVED inmediato sigue dando REFUND_SUCCESS', async () => {
     refundTransaction.mockResolvedValue(refund('APPROVED'))
@@ -301,5 +325,200 @@ describe('transactionRefundHandler — plazo global bajo los 18 s de Saleor (B-1
     const { log } = await correr()
     expect(log.error).not.toHaveBeenCalled()
     expect(log.warn).toHaveBeenCalledWith(expect.objectContaining({ amount: 3000 }), expect.any(String))
+  })
+})
+
+describe('transactionRefundHandler — medios que Wompi no reembolsa por API (B-2686)', () => {
+  beforeEach(() => {
+    refundTransaction.mockResolvedValue(refund('APPROVED'))
+  })
+
+  it.each([
+    ['PSE', { payment_method_type: 'PSE', payment_method: {} }, 'PSE'],
+    ['NEQUI', { payment_method_type: 'NEQUI', payment_method: {} }, 'Nequi'],
+    ['BANCOLOMBIA_TRANSFER', { payment_method_type: 'BANCOLOMBIA_TRANSFER' }, 'Botón Bancolombia'],
+    ['BANCOLOMBIA_QR', { payment_method_type: 'BANCOLOMBIA_QR' }, 'QR Bancolombia'],
+    ['CARD DEBIT', { payment_method: { extra: { card_type: 'DEBIT' } } }, 'tarjeta débito'],
+    ['CARD debit', { payment_method: { extra: { card_type: 'debit' } } }, 'tarjeta débito'],
+    ['otro medio saneado', { payment_method_type: 'otro medio <b>_x' }, 'OTROMEDIOB_X'],
+  ])('%s -> REFUND_FAILURE con el motivo, sin llamar a /refunds', async (_n, extra, medio) => {
+    getTransaction.mockResolvedValue(txn(extra))
+    const { payload, log } = await correr()
+    expect(refundTransaction).not.toHaveBeenCalled()
+    expect(getRefund).not.toHaveBeenCalled()
+    expect(payload).toEqual({ result: 'REFUND_FAILURE', amount: 3000, message: M1(medio) })
+    expect(payload).not.toHaveProperty('pspReference')
+    expect((payload.message as string).length).toBeLessThanOrEqual(512)
+    expect(log.warn).toHaveBeenCalled()
+  })
+
+  it('el mismo webhook reintentado responde lo mismo y sigue sin pedir nada (D4)', async () => {
+    getTransaction.mockResolvedValue(txn({ payment_method_type: 'PSE' }))
+    const a = (await correr()).payload
+    const b = (await correr()).payload
+    expect(b).toEqual(a)
+    expect(refundTransaction).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['sin liquidar (disbursement null)', { disbursement: null }],
+    ['liquidada', { disbursement: { id: 'd1' } }],
+  ])('CARD CREDIT %s -> POST y REFUND_SUCCESS', async (_n, extra) => {
+    getTransaction.mockResolvedValue(txn(extra))
+    const { payload } = await correr()
+    expect(refundTransaction).toHaveBeenCalledTimes(1)
+    expect(payload).toEqual({ result: 'REFUND_SUCCESS', amount: 3000, pspReference: '30954' })
+  })
+
+  it.each([
+    ['CARD sin payment_method', { payment_method: undefined }],
+    ['CARD sin extra', { payment_method: {} }],
+    ['CARD con card_type no textual', { payment_method: { extra: { card_type: 7 } } }],
+    ['CARD con card_type desconocido', { payment_method: { extra: { card_type: 'PREPAID' } } }],
+    ['sin payment_method_type', { payment_method_type: undefined }],
+    ['payment_method_type no textual', { payment_method_type: { a: 1 } }],
+    ['payment_method_type vacío', { payment_method_type: '' }],
+    ['id distinto', { id: 'otra', payment_method_type: 'PSE' }],
+  ])('%s -> sin evidencia positiva: POST', async (_n, extra) => {
+    getTransaction.mockResolvedValue(txn(extra))
+    const { payload } = await correr()
+    expect(refundTransaction).toHaveBeenCalledTimes(1)
+    expect(payload).toMatchObject({ result: 'REFUND_SUCCESS' })
+  })
+
+  it.each([
+    ['500', () => getTransaction.mockRejectedValue(new WompiHttpError('Wompi 500', 500))],
+    ['404', () => getTransaction.mockRejectedValue(new WompiHttpError('Wompi 404', 404))],
+    ['abort', () => getTransaction.mockRejectedValue(Object.assign(new Error('x'), { name: 'AbortError' }))],
+    ['respuesta nula', () => getTransaction.mockResolvedValue(null)],
+    [
+      'método ausente',
+      () =>
+        vi.mocked(wompiClient).mockReturnValue({ refundTransaction, getRefund } as unknown as ReturnType<typeof wompiClient>),
+    ],
+  ])('consulta previa %s -> POST como antes', async (_n, preparar) => {
+    preparar()
+    const { payload } = await correr()
+    expect(refundTransaction).toHaveBeenCalledTimes(1)
+    expect(payload).toMatchObject({ result: 'REFUND_SUCCESS' })
+  })
+
+  it('si la consulta previa falla queda un warn sin el texto del error', async () => {
+    getTransaction.mockRejectedValue(new SyntaxError('Unexpected token, "comprador@example.com" is not valid JSON'))
+    const { log } = await correr()
+    expect(log.warn).toHaveBeenCalledWith({ motivo: 'SyntaxError', status: undefined }, expect.any(String))
+    expect(JSON.stringify([log.info.mock.calls, log.warn.mock.calls, log.error.mock.calls])).not.toContain('comprador@')
+  })
+
+  it('el log de la consulta previa solo lleva medio, tipoTarjeta y desembolsada (B-1374)', async () => {
+    getTransaction.mockResolvedValue(
+      txn({
+        customer_email: 'comprador@example.com',
+        payment_method: { extra: { card_type: 'CREDIT', last_four: '4242', name: 'Persona' } },
+        disbursement: { id: 'desembolso-privado' },
+      }),
+    )
+    const { log } = await correr()
+    expect(log.info).toHaveBeenCalledWith(
+      { medio: 'CARD', tipoTarjeta: 'CREDIT', desembolsada: true },
+      expect.any(String),
+    )
+    const todo = JSON.stringify([log.info.mock.calls, log.warn.mock.calls, log.error.mock.calls])
+    for (const dato of ['comprador@', '4242', 'Persona', 'desembolso-privado']) expect(todo).not.toContain(dato)
+  })
+})
+
+describe('transactionRefundHandler — 422 de Wompi traducido (B-2686)', () => {
+  const rechazo422 = (messages: unknown) =>
+    new WompiHttpError('x', 422, { error: { type: 'INPUT_VALIDATION_ERROR', messages } })
+  const noAprobada = { transaction_id: ['La transacción no está aprobada'] }
+
+  it('transaction_id con crédito confirmado -> M2a', async () => {
+    refundTransaction.mockRejectedValue(rechazo422(noAprobada))
+    const { payload } = await correr()
+    expect(payload).toEqual({
+      result: 'REFUND_FAILURE',
+      amount: 3000,
+      message: `${M2A} transaction_id: La transacción no está aprobada`,
+    })
+  })
+
+  it.each([
+    ['sin card_type', () => getTransaction.mockResolvedValue(txn({ payment_method: {} }))],
+    ['consulta fallida', () => getTransaction.mockRejectedValue(new WompiHttpError('Wompi 500', 500))],
+  ])('transaction_id %s -> M2b', async (_n, preparar) => {
+    preparar()
+    refundTransaction.mockRejectedValue(rechazo422(noAprobada))
+    const { payload } = await correr()
+    expect(payload).toMatchObject({ message: `${M2B} transaction_id: La transacción no está aprobada` })
+  })
+
+  it('amount_in_cents -> M3', async () => {
+    refundTransaction.mockRejectedValue(rechazo422({ amount_in_cents: ['Monto inválido'] }))
+    const { payload } = await correr()
+    expect(payload).toMatchObject({ message: `${M3} amount_in_cents: Monto inválido` })
+  })
+
+  it('con un texto de Wompi larguísimo el mensaje no pasa de 512', async () => {
+    getTransaction.mockResolvedValue(txn({ payment_method: {} }))
+    refundTransaction.mockRejectedValue(rechazo422({ transaction_id: ['x'.repeat(2000)] }))
+    const { payload } = await correr()
+    expect((payload.message as string).startsWith(M2B)).toBe(true)
+    expect((payload.message as string).length).toBeLessThanOrEqual(512)
+  })
+
+  it('UNPROCESSABLE con reason -> genérico más la razón', async () => {
+    refundTransaction.mockRejectedValue(
+      new WompiHttpError('x', 422, { error: { type: 'UNPROCESSABLE', reason: 'Saldo insuficiente' } }),
+    )
+    const { payload } = await correr()
+    expect(payload).toMatchObject({ message: 'Wompi rechazó la solicitud de reembolso: Saldo insuficiente' })
+  })
+
+  it('4xx sin cuerpo -> genérico', async () => {
+    refundTransaction.mockRejectedValue(new WompiHttpError('x', 422))
+    const { payload } = await correr()
+    expect(payload).toMatchObject({ message: 'Wompi rechazó la solicitud de reembolso' })
+  })
+})
+
+describe('transactionRefundHandler — la consulta previa dentro del plazo (B-2686)', () => {
+  beforeEach(() => {
+    // `AbortSignal.timeout` usa un reloj que los fake timers no controlan: se emula con ellos.
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms: number) => {
+      const ac = new AbortController()
+      setTimeout(() => ac.abort(new DOMException('timeout', 'TimeoutError')), ms)
+      return ac.signal
+    })
+  })
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('una consulta colgada se corta a los 4 s y el POST sigue con el plazo restante', async () => {
+    getTransaction.mockImplementation(colgada)
+    const inicio = Date.now()
+    let postEnMs: number | undefined
+    refundTransaction.mockImplementation((...args: unknown[]) => {
+      postEnMs = Date.now() - inicio
+      expect(ultimaSenal(args).aborted).toBe(false)
+      return colgada(...args)
+    })
+    const { payload } = await correr()
+    expect(postEnMs).toBe(4000)
+    expect(Date.now() - inicio).toBeGreaterThanOrEqual(PLAZO_GLOBAL_MS)
+    expect(payload.pspReference).toMatch(PREFIJO_SIN_ID)
+    expect(payload).not.toHaveProperty('result')
+  })
+
+  it('si la consulta agota el plazo global no se llama a /refunds: no final sin-id', async () => {
+    vi.mocked(verifySaleorWebhook).mockImplementationOnce(
+      () => new Promise((res) => setTimeout(res, PLAZO_GLOBAL_MS - 1000)) as never,
+    )
+    getTransaction.mockImplementation(colgada)
+    const { payload } = await correr()
+    expect(refundTransaction).not.toHaveBeenCalled()
+    expect(payload).not.toHaveProperty('result')
+    expect(payload.pspReference).toMatch(PREFIJO_SIN_ID)
   })
 })

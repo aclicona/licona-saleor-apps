@@ -127,7 +127,8 @@ La anulación pudo aplicarse en Wompi, por eso el estado desconocido no se cierr
 
 | Situación | Respuesta |
 |---|---|
-| Wompi devuelve 4xx de validación al crear (excepto 408/429) | `REFUND_FAILURE`, `message` fijo («Wompi rechazó la solicitud de reembolso») |
+| La consulta previa demuestra que el medio no admite reembolso por API (B-2686) | `REFUND_FAILURE` con motivo, sin `pspReference` y sin llamar a `/refunds` (ver «Medios no reembolsables y devolución manual») |
+| Wompi devuelve 4xx de validación al crear (excepto 408/429) | `REFUND_FAILURE`; `message` traducido en los 422 conocidos, o «Wompi rechazó la solicitud de reembolso» (más el texto de Wompi si lo trae) |
 | Reembolso `DECLINED`/`ERROR`/`VOIDED` | `REFUND_FAILURE` con `status_message` de Wompi |
 | Timeout, `fetch failed`, 5xx, 408/429 al crear, o Wompi responde sin `id` | sin `result`, `pspReference` = `<pspReference de la transacción>:reembolso-sin-id:<uuid>` (único por petición) |
 | Cualquier fallo al sondear `getRefund` tras crear | sin `result`, `pspReference` = id del reembolso |
@@ -178,6 +179,79 @@ excluyendo por `created_at` exacto los reembolsos ya conocidos. Wompi NO tiene e
 Un único candidato se decide con la misma tabla que el caso con id (mensaje con «casado por importe y fecha, sin id»);
 0 candidatos vencidos, varios candidatos, dos requests sin-id del mismo importe o un conocido no consultable quedan en
 `log.error` para revisión humana, nunca como fallo. Reglas completas (ruling de Fable) en `conciliacion.md`.
+
+## Medios no reembolsables y devolución manual (B-2686)
+
+Wompi confirmó por soporte (caso 702256, 2026-11-27) que **los reembolsos por API aplican solo a tarjeta de
+crédito**; en PSE, Nequi y Botón Bancolombia la devolución se gestiona entre comercio y comprador. Antes de
+`POST /v1/refunds`, `transaction-refund` consulta `GET /v1/transactions/{psp}` (tope propio de 4 s, dentro del plazo
+global) y **bloquea solo con evidencia positiva** (`lib/medio-reembolsable.ts`):
+
+| Respuesta de la consulta | Qué hace la App |
+|---|---|
+| `payment_method_type` textual distinto de `CARD` (PSE, NEQUI, BANCOLOMBIA_*, otro) | No llama a `/refunds`: `REFUND_FAILURE` |
+| `CARD` con `payment_method.extra.card_type` = `DEBIT` (sin distinguir mayúsculas) | No llama a `/refunds`: `REFUND_FAILURE` |
+| `CARD` con `card_type` = `CREDIT`, liquidada o no (`disbursement`) | `POST /v1/refunds` |
+| `CARD` sin `card_type` o con otro valor; sin `payment_method_type` textual; otro `id` | `POST /v1/refunds` |
+| La consulta falla (timeout, 5xx, 404, forma rara) | `warn` y `POST /v1/refunds` |
+
+`disbursement` nulo no bloquea ni reintenta en diferido: solo se loguea `desembolsada`. El log de la consulta lleva
+únicamente `medio`, `tipoTarjeta` y `desembolsada` (B-1374). Si la consulta consume todo el plazo, se responde por
+el camino no final de B-1071. El campo `card_type` no está verificado contra una respuesta real de crédito.
+
+### Mensajes al operador
+
+- Medio no reembolsable (`{medio}`: PSE, Nequi, Botón Bancolombia, QR Bancolombia, tarjeta débito; otro tipo,
+  saneado a `[A-Z0-9_]`, máximo 30): «Wompi no reembolsa por API los pagos con {medio}: solo los de tarjeta de
+  crédito. No se pidió nada a Wompi ni se movió dinero. Devuelve el dinero al comprador por transferencia y
+  regístralo en el pedido como devolución manual.»
+- 422 con `messages.transaction_id` y crédito confirmado: «Wompi rechazó el reembolso: el pago todavía no admite
+  reembolso. Lo habitual es que aún no esté liquidado (puede tardar hasta 3 días hábiles desde la compra). Reintenta
+  más adelante. No se movió dinero. Texto de Wompi: {motivo}»
+- El mismo 422 sin crédito confirmado añade, antes de «No se movió dinero»: «Si se pagó con tarjeta débito, Wompi no
+  lo reembolsa: haz una devolución manual.»
+- 422 con `messages.amount_in_cents`: «Wompi rechazó el reembolso por el importe: supera lo que queda por reembolsar
+  o ya hay un reembolso en curso para este pago. No se movió dinero. Texto de Wompi: {motivo}»
+- Otros 4xx: «Wompi rechazó la solicitud de reembolso», seguido de `error.messages` o `error.reason` si vienen.
+
+El 422 se clasifica por la clave de `messages`, nunca por el texto. `{motivo}` se acota a 200 caracteres y el
+mensaje completo a 512.
+
+### Registrar una devolución manual
+
+Es el flujo nativo de Saleor; la App no interviene. Después de hacer la transferencia al comprador, un operador
+staff con el permiso `HANDLE_PAYMENTS` ejecuta en el playground del Dashboard (sustituyendo los `<…>`;
+`<importe>` es un número sin comillas):
+
+```graphql
+mutation {
+  transactionCreate(
+    id: "<ID global del pedido>"
+    transaction: {
+      name: "Devolución manual por transferencia"
+      pspReference: "devolucion-manual-<nº pedido>-<AAAAMMDD>"
+      amountRefunded: { amount: <importe>, currency: "COP" }
+      availableActions: []
+    }
+    transactionEvent: {
+      pspReference: "devolucion-manual-<nº pedido>-<AAAAMMDD>"
+      message: "Devuelto por transferencia el <fecha>. Pago original Wompi <psp>."
+    }
+  ) {
+    transaction { id refundedAmount { amount } }
+    errors { field code message }
+  }
+}
+```
+
+Limitaciones:
+
+- El pedido muestra «Reembolsado» en una **transacción aparte** y sigue figurando como cobrado en total.
+- La transacción de Wompi queda intacta (con el intento de reembolso fallido en su historial).
+- La firma de la mutación se comprobó contra el esquema del fork (`stable/3.23`); **no se ha probado contra un
+  Saleor en marcha**.
+- No usar `transactionEventReport`: Saleor no lo permite a un usuario staff sobre una transacción de una App.
+
 ## Webhook entrante: contraste con la API de Wompi y frescura (B-1900)
 
 La firma del evento solo cubre lo que él mismo enumera en `signature.properties`. Por eso, antes de reportar a

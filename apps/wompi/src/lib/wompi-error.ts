@@ -43,20 +43,64 @@ export function esReferenciaDuplicada(error: unknown): boolean {
 
 const MAX_MOTIVO = 200
 
+interface CuerpoDeError {
+  error?: { messages?: unknown; reason?: unknown }
+}
+
+const errorDelCuerpo = (error: WompiHttpError) => (error.cuerpo as CuerpoDeError | null | undefined)?.error
+
+/** `error.messages` del cuerpo (campo -> lista de textos), o vacío si no viene o no es un objeto. */
+function mensajesDe(error: WompiHttpError): Record<string, unknown> {
+  const mensajes = errorDelCuerpo(error)?.messages
+  if (!mensajes || typeof mensajes !== 'object' || Array.isArray(mensajes)) return {}
+  return mensajes as Record<string, unknown>
+}
+
+const textosDe = (valor: unknown) =>
+  (Array.isArray(valor) ? valor : [valor]).filter((t): t is string => typeof t === 'string' && t.length > 0)
+
+const acotar = (texto: string, max: number) => (texto.length > max ? `${texto.slice(0, max - 1)}…` : texto)
+
 /**
- * Texto de validación que Wompi devuelve en un 4xx (`error.messages`: campo -> lista de textos), para
- * mostrárselo al operador (B-2524). Solo `campo: texto` de cadenas, sin más cuerpo, acotado a 200 caracteres.
- * Vacío si no es un rechazo definitivo o el cuerpo no trae mensajes: 5xx, timeouts y red siguen genéricos.
+ * Texto que Wompi devuelve en un 4xx, para mostrárselo al operador (B-2524): `error.messages` (campo -> lista de
+ * textos) o, en la forma `UNPROCESSABLE`, `error.reason` (B-2686). Solo cadenas, sin más cuerpo, acotado a 200
+ * caracteres. Vacío si no es un rechazo definitivo o el cuerpo no trae texto: 5xx, timeouts y red siguen genéricos.
  */
 export function motivoDeRechazo(error: unknown): string {
   if (!esRechazoDefinitivo(error)) return ''
-  const mensajes = (error.cuerpo as { error?: { messages?: unknown } } | null | undefined)?.error?.messages
-  if (!mensajes || typeof mensajes !== 'object' || Array.isArray(mensajes)) return ''
   const partes: string[] = []
-  for (const [campo, valor] of Object.entries(mensajes as Record<string, unknown>)) {
-    const textos = (Array.isArray(valor) ? valor : [valor]).filter((t): t is string => typeof t === 'string' && t.length > 0)
+  for (const [campo, valor] of Object.entries(mensajesDe(error))) {
+    const textos = textosDe(valor)
     if (textos.length > 0) partes.push(`${campo}: ${textos.join(' ')}`)
   }
-  const motivo = partes.join('; ')
-  return motivo.length > MAX_MOTIVO ? `${motivo.slice(0, MAX_MOTIVO - 1)}…` : motivo
+  const razon = errorDelCuerpo(error)?.reason
+  const motivo = partes.join('; ') || (typeof razon === 'string' ? razon : '')
+  return acotar(motivo, MAX_MOTIVO)
+}
+
+/** Mensaje genérico hacia Saleor; en un 4xx se le añade el texto de Wompi (B-2524). El resto del error va solo al log. */
+const MENSAJE_RECHAZO = 'Wompi rechazó la solicitud de reembolso'
+
+const TODAVIA_NO =
+  'Wompi rechazó el reembolso: el pago todavía no admite reembolso. Lo habitual es que aún no esté liquidado (puede tardar hasta 3 días hábiles desde la compra). Reintenta más adelante.'
+const SI_ERA_DEBITO = 'Si se pagó con tarjeta débito, Wompi no lo reembolsa: haz una devolución manual.'
+const POR_IMPORTE =
+  'Wompi rechazó el reembolso por el importe: supera lo que queda por reembolsar o ya hay un reembolso en curso para este pago.'
+/** Tope total del `message` hacia Saleor. */
+const MAX_MENSAJE = 512
+
+/**
+ * Motivo legible de un rechazo definitivo al crear un reembolso (B-2686). Como `esReferenciaDuplicada`, un 422 se
+ * clasifica por la CLAVE de `error.messages`, nunca por el texto. `creditoConfirmado`: la consulta previa vio una
+ * tarjeta de crédito; si no, se avisa de que un débito no se reembolsa.
+ */
+export function mensajeDeRechazoReembolso(error: WompiHttpError, creditoConfirmado: boolean): string {
+  const motivo = motivoDeRechazo(error)
+  const mensajes = error.status === 422 ? mensajesDe(error) : {}
+  const traducido = (explicacion: string) => acotar(`${explicacion} No se movió dinero. Texto de Wompi: ${motivo}`, MAX_MENSAJE)
+  if (textosDe(mensajes.transaction_id).length > 0) {
+    return traducido(creditoConfirmado ? TODAVIA_NO : `${TODAVIA_NO} ${SI_ERA_DEBITO}`)
+  }
+  if (textosDe(mensajes.amount_in_cents).length > 0) return traducido(POR_IMPORTE)
+  return motivo ? `${MENSAJE_RECHAZO}: ${motivo}` : MENSAJE_RECHAZO
 }
