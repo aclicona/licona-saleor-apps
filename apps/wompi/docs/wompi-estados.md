@@ -129,7 +129,7 @@ La anulación pudo aplicarse en Wompi, por eso el estado desconocido no se cierr
 |---|---|
 | La consulta previa demuestra que el medio no admite reembolso por API (B-2686) | `REFUND_FAILURE` con motivo, sin `pspReference` y sin llamar a `/refunds` (ver «Medios no reembolsables y devolución manual») |
 | Wompi devuelve 4xx de validación al crear (excepto 408/429) | `REFUND_FAILURE`; `message` traducido en los 422 conocidos, o «Wompi rechazó la solicitud de reembolso» (más el texto de Wompi si lo trae) |
-| Reembolso `DECLINED`/`ERROR`/`VOIDED` | `REFUND_FAILURE` con `status_message` de Wompi |
+| Reembolso `DECLINED`/`ERROR`/`VOIDED`/`CANCELLED` | `REFUND_FAILURE` con `status_message` de Wompi |
 | Timeout, `fetch failed`, 5xx, 408/429 al crear, o Wompi responde sin `id` | sin `result`, `pspReference` = `<pspReference de la transacción>:reembolso-sin-id:<uuid>` (único por petición) |
 | Cualquier fallo al sondear `getRefund` tras crear | sin `result`, `pspReference` = id del reembolso |
 | `PENDING` tras el sondeo | sin `result`, `pspReference` = id del reembolso |
@@ -166,7 +166,7 @@ plazo global `PLAZO_GLOBAL_MS` = 15 000 ms (margen de ~3 s) que **cuenta desde l
 | Estado del reembolso en Wompi | Resultado |
 |---|---|
 | `APPROVED` | `REFUND_SUCCESS`, `message` fijo «Wompi: reembolso confirmado (APPROVED)» |
-| `DECLINED` / `ERROR` / `VOIDED` | `REFUND_FAILURE`, `message` fijo «Wompi no aprobó el reembolso (ESTADO)» (nunca el `status_message` de Wompi, B-1061) |
+| `DECLINED` / `ERROR` / `VOIDED` / `CANCELLED` | `REFUND_FAILURE`, `message` fijo «Wompi no aprobó el reembolso (ESTADO)» (nunca el `status_message` de Wompi, B-1061) |
 | `PENDING` dentro del margen | se espera |
 | `PENDING` vencido, otro estado o `404` | no se decide: `log.error` y revisión humana (un `PENDING` puede aprobarse después; no se cierra como fallo) |
 

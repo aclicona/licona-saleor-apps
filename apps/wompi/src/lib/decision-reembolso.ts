@@ -15,7 +15,7 @@ import type { WompiRefund, WompiTransaction } from './wompi-client.js'
 
 export const MENSAJE_REEMBOLSO_OK = 'Wompi: reembolso confirmado (APPROVED)'
 const SUFIJO_SIN_ID = '; casado por importe y fecha, sin id'
-const ESTADOS_REEMBOLSO_FALLIDO = new Set(['DECLINED', 'ERROR', 'VOIDED'])
+const ESTADOS_REEMBOLSO_FALLIDO = new Set(['DECLINED', 'ERROR', 'VOIDED', 'CANCELLED'])
 /** Familias de evento que pueden llevar el psp de un reembolso (REFUND_REVERSE no). */
 const TIPOS_REEMBOLSO = new Set(['REFUND_REQUEST', 'REFUND_SUCCESS', 'REFUND_FAILURE'])
 /** Holgura de la ventana de casado: el request y el reembolso de Wompi no nacen en el mismo instante. */
@@ -34,7 +34,7 @@ export function importeReembolsoCop(r: { amount_in_cents: number }): number | un
   }
 }
 
-/** APPROVED → éxito; DECLINED/ERROR/VOIDED → fallo (mensaje fijo, B-1061); PENDING en margen → esperar; resto → sin decidir. */
+/** APPROVED → éxito; DECLINED/ERROR/VOIDED/CANCELLED → fallo (mensaje fijo, B-1061); PENDING en margen → esperar; resto → sin decidir. */
 export function decisionPorEstado(
   estado: string,
   importeWompiCop: number | undefined,

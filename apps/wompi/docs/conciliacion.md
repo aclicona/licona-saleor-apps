@@ -54,7 +54,7 @@ Tras el bucle de transacciones, la misma corrida cierra las **anulaciones que qu
 
 Mismo motor, tras las anulaciones y antes del log final: cierra los `REFUND_REQUEST` que quedaron abiertos
 (`transaction-refund` respondió sin `result`). Consulta `GET /refunds/{psp}` (`politicaReembolsos`) y reporta
-`REFUND_SUCCESS` (`APPROVED`) o `REFUND_FAILURE` (`DECLINED`/`ERROR`/`VOIDED`); `PENDING` espera 60 min
+`REFUND_SUCCESS` (`APPROVED`) o `REFUND_FAILURE` (`DECLINED`/`ERROR`/`VOIDED`/`CANCELLED`); `PENDING` espera 60 min
 (`MARGEN_REEMBOLSO_PENDIENTE_MIN`) y después queda para revisión humana, nunca como fallo. Resumen en la clave
 opcional `reembolsos` (misma forma que `anulaciones`); un `errorApi` de anulaciones no impide que corran.
 
@@ -121,6 +121,9 @@ se hace por `created_at` exacto (regla 3 del ruling).
 6. **0 candidatos:** dentro del margen → esperar; vencido → `sin-decidir`. **> 1 candidato:** `sin-decidir` de inmediato.
 7. **Cierre.** Se reporta con el `pspReference` sin-id del request y su importe, `message` indicando que fue casado por importe y fecha sin id, y `log.warn` con `created_at` del item y los ids excluidos, para auditoría.
 Riesgos: aceptado dos reembolsos del mismo importe con created_at idéntico al ms; rechazado cerrar como fallo con 0 candidatos. Si el API añade `id` al embebido, el paso 3 pasa a exclusión por id.
+
+**Ampliación (B-2692).** `CANCELLED` también es fallo en la tabla de estados (caso con id y casado sin id), igual que
+en `refund.updated` (B-2523/B-2525); el ruling de arriba se conserva literal.
 
 Implementación: `lib/decision-reembolso.ts` (casado y tabla de estados), `lib/refunds-embebidos.ts` (validación de la
 forma del dato externo; un item mal formado no cuenta). El `log.warn` de cierre lleva `casadoSinId: { createdAt, idsExcluidos }`

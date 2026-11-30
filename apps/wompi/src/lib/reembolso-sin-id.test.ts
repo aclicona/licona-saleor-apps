@@ -88,7 +88,7 @@ describe('reembolsos sin id: casado contra refunds[] de la transacción (B-1097)
     )
   })
 
-  it.each(['DECLINED', 'ERROR', 'VOIDED'])('%s → REFUND_FAILURE con mensaje fijo, nunca status_message', async (status) => {
+  it.each(['DECLINED', 'ERROR', 'VOIDED', 'CANCELLED'])('%s → REFUND_FAILURE con mensaje fijo, nunca status_message', async (status) => {
     const { s } = await correr(tx(), wompi({ refunds: [item(0.1, { status, status_message: 'texto interno' })] }))
     expect(s.reportar).toHaveBeenCalledWith(expect.objectContaining({
       type: 'REFUND_FAILURE', pspReference: SIN_ID, amount: 50000,

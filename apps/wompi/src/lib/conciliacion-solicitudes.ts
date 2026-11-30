@@ -262,7 +262,7 @@ export function politicaAnulaciones(
 
 /**
  * Política de reembolsos (B-1077, B-1097). Con id: `GET /refunds/{id}`; APPROVED → éxito;
- * DECLINED/ERROR/VOIDED → fallo (mensaje fijo, nunca `status_message` de Wompi, B-1061); PENDING dentro del
+ * DECLINED/ERROR/VOIDED/CANCELLED → fallo (mensaje fijo, nunca `status_message` de Wompi, B-1061); PENDING dentro del
  * margen → esperar; PENDING vencido u otro estado → sin decidir (un reembolso PENDING aún puede aprobarse, así
  * que NO se cierra como fallo). 404 → sin decidir. Un psp sin id (`:reembolso-sin-id:`) se casa contra
  * `refunds[]` de la transacción por importe y fecha (`decision-reembolso.ts`; Wompi no tiene listado de

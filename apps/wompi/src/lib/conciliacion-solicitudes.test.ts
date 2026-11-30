@@ -223,7 +223,7 @@ describe('conciliarSolicitudesPendientes (reembolsos, B-1077)', () => {
     expect(log.warn).toHaveBeenCalledTimes(1)
   })
 
-  it.each(['DECLINED', 'ERROR', 'VOIDED'] as const)('%s → REFUND_FAILURE con mensaje fijo, sin status_message de Wompi', async (status) => {
+  it.each(['DECLINED', 'ERROR', 'VOIDED', 'CANCELLED'] as const)('%s → REFUND_FAILURE con mensaje fijo, sin status_message de Wompi', async (status) => {
     const { r, s } = await correrR([txR()], wompiR({ status, status_message: 'texto interno de Wompi' }))
     expect(s.reportar).toHaveBeenCalledWith({
       transactionId: 'T1', type: 'REFUND_FAILURE', amount: 50000, pspReference: '4567', message: `Wompi no aprobó el reembolso (${status})`,
