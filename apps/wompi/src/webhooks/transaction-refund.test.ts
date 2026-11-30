@@ -74,11 +74,11 @@ afterEach(() => {
 })
 
 const M2A =
-  'Wompi rechazó el reembolso: el pago todavía no admite reembolso. Lo habitual es que aún no esté liquidado (puede tardar hasta 3 días hábiles desde la compra). Reintenta más adelante. No se movió dinero. Texto de Wompi:'
+  'Wompi rechazó el reembolso: el pago todavía no admite reembolso. Lo habitual es que aún no esté liquidado (puede tardar hasta 3 días hábiles desde la compra). Reintenta más adelante. Esta solicitud no movió dinero. Texto de Wompi:'
 const M2B =
-  'Wompi rechazó el reembolso: el pago todavía no admite reembolso. Lo habitual es que aún no esté liquidado (puede tardar hasta 3 días hábiles desde la compra). Reintenta más adelante. Si se pagó con tarjeta débito, Wompi no lo reembolsa: haz una devolución manual. No se movió dinero. Texto de Wompi:'
+  'Wompi rechazó el reembolso: el pago todavía no admite reembolso. Lo habitual es que aún no esté liquidado (puede tardar hasta 3 días hábiles desde la compra). Reintenta más adelante. Si se pagó con tarjeta débito, Wompi no lo reembolsa: confírmalo en el panel de Wompi antes de devolver a mano. Esta solicitud no movió dinero. Texto de Wompi:'
 const M3 =
-  'Wompi rechazó el reembolso por el importe: supera lo que queda por reembolsar o ya hay un reembolso en curso para este pago. No se movió dinero. Texto de Wompi:'
+  'Wompi rechazó el reembolso por el importe: supera lo que queda por reembolsar o ya hay un reembolso en curso para este pago. Esta solicitud no movió dinero. Antes de devolver a mano, revisa en el panel de Wompi si este pago ya tiene un reembolso. Texto de Wompi:'
 const M1 = (medio: string) =>
   `Wompi no reembolsa por API los pagos con ${medio}: solo los de tarjeta de crédito. No se pidió nada a Wompi ni se movió dinero. Devuelve el dinero al comprador por transferencia y regístralo en el pedido como devolución manual.`
 
@@ -459,11 +459,15 @@ describe('transactionRefundHandler — 422 de Wompi traducido (B-2686)', () => {
     expect(payload).toMatchObject({ message: `${M3} amount_in_cents: Monto inválido` })
   })
 
-  it('con un texto de Wompi larguísimo el mensaje no pasa de 512', async () => {
-    getTransaction.mockResolvedValue(txn({ payment_method: {} }))
-    refundTransaction.mockRejectedValue(rechazo422({ transaction_id: ['x'.repeat(2000)] }))
+  it.each([
+    ['M2a', {}, 'transaction_id', M2A],
+    ['M2b', { payment_method: {} }, 'transaction_id', M2B],
+    ['M3', {}, 'amount_in_cents', M3],
+  ])('%s con un texto de Wompi larguísimo: no pasa de 512 y las frases fijas no se cortan', async (_n, extra, campo, fijo) => {
+    getTransaction.mockResolvedValue(txn(extra))
+    refundTransaction.mockRejectedValue(rechazo422({ [campo]: ['x'.repeat(2000)] }))
     const { payload } = await correr()
-    expect((payload.message as string).startsWith(M2B)).toBe(true)
+    expect((payload.message as string).startsWith(`${fijo} ${campo}: x`)).toBe(true)
     expect((payload.message as string).length).toBeLessThanOrEqual(512)
   })
 

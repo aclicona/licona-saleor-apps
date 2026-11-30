@@ -207,11 +207,12 @@ el camino no final de B-1071. El campo `card_type` no está verificado contra un
   regístralo en el pedido como devolución manual.»
 - 422 con `messages.transaction_id` y crédito confirmado: «Wompi rechazó el reembolso: el pago todavía no admite
   reembolso. Lo habitual es que aún no esté liquidado (puede tardar hasta 3 días hábiles desde la compra). Reintenta
-  más adelante. No se movió dinero. Texto de Wompi: {motivo}»
-- El mismo 422 sin crédito confirmado añade, antes de «No se movió dinero»: «Si se pagó con tarjeta débito, Wompi no
-  lo reembolsa: haz una devolución manual.»
+  más adelante. Esta solicitud no movió dinero. Texto de Wompi: {motivo}»
+- El mismo 422 sin crédito confirmado añade, antes de «Esta solicitud no movió dinero»: «Si se pagó con tarjeta
+  débito, Wompi no lo reembolsa: confírmalo en el panel de Wompi antes de devolver a mano.»
 - 422 con `messages.amount_in_cents`: «Wompi rechazó el reembolso por el importe: supera lo que queda por reembolsar
-  o ya hay un reembolso en curso para este pago. No se movió dinero. Texto de Wompi: {motivo}»
+  o ya hay un reembolso en curso para este pago. Esta solicitud no movió dinero. Antes de devolver a mano, revisa en
+  el panel de Wompi si este pago ya tiene un reembolso. Texto de Wompi: {motivo}»
 - Otros 4xx: «Wompi rechazó la solicitud de reembolso», seguido de `error.messages` o `error.reason` si vienen.
 
 El 422 se clasifica por la clave de `messages`, nunca por el texto. `{motivo}` se acota a 200 caracteres y el
@@ -219,7 +220,16 @@ mensaje completo a 512.
 
 ### Registrar una devolución manual
 
-Es el flujo nativo de Saleor; la App no interviene. Después de hacer la transferencia al comprador, un operador
+Es el flujo nativo de Saleor; la App no interviene.
+
+Pasos previos obligatorios (Saleor no exige un `pspReference` único: ejecutar la mutación dos veces duplica el
+reembolso contable):
+
+1. Antes de transferir, revisar en el panel de Wompi que el pago no tenga ya un reembolso.
+2. Antes de ejecutar la mutación, comprobar en el pedido que no exista ya una transacción
+   `devolucion-manual-<nº pedido>-…` (con cualquier fecha).
+
+Después de hacer la transferencia al comprador, un operador
 staff con el permiso `HANDLE_PAYMENTS` ejecuta en el playground del Dashboard (sustituyendo los `<…>`;
 `<importe>` es un número sin comillas):
 

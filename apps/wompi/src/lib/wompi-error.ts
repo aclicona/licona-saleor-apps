@@ -83,9 +83,12 @@ const MENSAJE_RECHAZO = 'Wompi rechazó la solicitud de reembolso'
 
 const TODAVIA_NO =
   'Wompi rechazó el reembolso: el pago todavía no admite reembolso. Lo habitual es que aún no esté liquidado (puede tardar hasta 3 días hábiles desde la compra). Reintenta más adelante.'
-const SI_ERA_DEBITO = 'Si se pagó con tarjeta débito, Wompi no lo reembolsa: haz una devolución manual.'
+const SI_ERA_DEBITO =
+  'Si se pagó con tarjeta débito, Wompi no lo reembolsa: confírmalo en el panel de Wompi antes de devolver a mano.'
 const POR_IMPORTE =
   'Wompi rechazó el reembolso por el importe: supera lo que queda por reembolsar o ya hay un reembolso en curso para este pago.'
+const SIN_DINERO = 'Esta solicitud no movió dinero.'
+const REVISA_ANTES = 'Antes de devolver a mano, revisa en el panel de Wompi si este pago ya tiene un reembolso.'
 /** Tope total del `message` hacia Saleor. */
 const MAX_MENSAJE = 512
 
@@ -97,10 +100,11 @@ const MAX_MENSAJE = 512
 export function mensajeDeRechazoReembolso(error: WompiHttpError, creditoConfirmado: boolean): string {
   const motivo = motivoDeRechazo(error)
   const mensajes = error.status === 422 ? mensajesDe(error) : {}
-  const traducido = (explicacion: string) => acotar(`${explicacion} No se movió dinero. Texto de Wompi: ${motivo}`, MAX_MENSAJE)
+  const traducido = (explicacion: string) => acotar(`${explicacion} Texto de Wompi: ${motivo}`, MAX_MENSAJE)
   if (textosDe(mensajes.transaction_id).length > 0) {
-    return traducido(creditoConfirmado ? TODAVIA_NO : `${TODAVIA_NO} ${SI_ERA_DEBITO}`)
+    const debito = creditoConfirmado ? '' : ` ${SI_ERA_DEBITO}`
+    return traducido(`${TODAVIA_NO}${debito} ${SIN_DINERO}`)
   }
-  if (textosDe(mensajes.amount_in_cents).length > 0) return traducido(POR_IMPORTE)
+  if (textosDe(mensajes.amount_in_cents).length > 0) return traducido(`${POR_IMPORTE} ${SIN_DINERO} ${REVISA_ANTES}`)
   return motivo ? `${MENSAJE_RECHAZO}: ${motivo}` : MENSAJE_RECHAZO
 }
