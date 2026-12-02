@@ -19,6 +19,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # B-2803: el esquema GraphQL vive en el fork público. Sin `ref` a propósito
+      # (ruling de Fable): la rama por defecto del fork es la línea stable/X.Y
+      # vigente, así un cambio de esquema que rompa las queries de las Apps se ve
+      # aquí antes de la ventana de despliegue. Un rojo puede venir del fork y no
+      # de este PR: el paso siguiente deja rama y SHA del esquema en el resumen.
+      - uses: actions/checkout@v4
+        with:
+          repository: aclicona/licona-saleor
+          path: .fork-saleor
+          sparse-checkout: saleor/graphql/schema.graphql
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Esquema del fork (rama y SHA)
+        run: |
+          rama=$(git -C .fork-saleor rev-parse --abbrev-ref HEAD)
+          sha=$(git -C .fork-saleor rev-parse HEAD)
+          echo "Esquema del fork: aclicona/licona-saleor@$rama ($sha)" | tee -a "$GITHUB_STEP_SUMMARY"
+          case "$rama" in
+            stable/*) ;;
+            *) echo "::error::la rama por defecto del fork no es stable/*: $rama"; exit 1 ;;
+          esac
+          test -s .fork-saleor/saleor/graphql/schema.graphql || { echo "::error::falta o está vacío saleor/graphql/schema.graphql en el fork"; exit 1; }
+
       # La versión de pnpm sale del campo `packageManager` de package.json
       # (pnpm/action-setup la lee sola); la de Node, de .nvmrc. Así CI, los
       # Dockerfile y el desarrollo local usan las mismas versiones.
@@ -42,11 +66,14 @@ jobs:
       - run: pnpm typecheck
 
       - run: pnpm test
+        env:
+          SALEOR_SCHEMA_PATH: ${{ github.workspace }}/.fork-saleor/saleor/graphql/schema.graphql
 
       # B-382: valida las subscriptions del manifiesto contra el esquema del fork.
-      # Se omite mientras SALEOR_SCHEMA_PATH no exista (el esquema vive en el repo
-      # del fork); ver scripts/validar-subscriptions.mjs.
-      - run: pnpm check:subscriptions
+      # `--requerido` (B-2803): sin esquema falla, nunca se vuelve a omitir en silencio.
+      - run: pnpm check:subscriptions --requerido
+        env:
+          SALEOR_SCHEMA_PATH: ${{ github.workspace }}/.fork-saleor/saleor/graphql/schema.graphql
 
       # B-1858: detecta Dockerfiles que olvidan el manifiesto de alguna App del
       # workspace (drift que de otro modo solo aparece al construir en Railway).
