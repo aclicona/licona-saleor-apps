@@ -12,6 +12,12 @@ import {
   type PoliticaSolicitud,
   type ResultadoSolicitudes,
 } from './conciliacion-solicitudes.js'
+import {
+  cerrarHuerfanasSinCobro,
+  type ConsultorWompiReferencia,
+  type LectorHuerfanasSaleor,
+  type ResultadoHuerfanas,
+} from './conciliacion-huerfanas.js'
 
 /**
  * Backstop de conciliación contra el API de Wompi (B-412).
@@ -81,6 +87,8 @@ export interface ResultadoConciliacion {
   anulaciones?: ResultadoSolicitudes
   /** Cierre de reembolsos pendientes (B-1077). Ausente si no está cableado. */
   reembolsos?: ResultadoSolicitudes
+  /** Cierre de transacciones sin cobro en Wompi (B-2804). Ausente si no está cableado. */
+  huerfanas?: ResultadoHuerfanas
 }
 
 /** Dependencias opcionales del paso que cierra solicitudes pendientes (B-1083). */
@@ -90,11 +98,21 @@ export interface DepsSolicitudes {
   ahora?: Date
 }
 
+/** Dependencias opcionales del paso que cierra las huérfanas sin cobro en Wompi (B-2804). */
+export interface DepsHuerfanas {
+  saleorLector: LectorHuerfanasSaleor
+  wompi: ConsultorWompiReferencia
+  ahora?: Date
+  /** Omitido: `ttlBloqueoMs()` (el TTL de la guardia de segundo cobro). */
+  ttlMs?: number
+}
+
 export async function conciliarTransaccionesWompi(deps: {
   wompi: FuenteTransaccionesWompi
   saleor: ReportadorSaleor
   anulaciones?: DepsSolicitudes
   reembolsos?: DepsSolicitudes
+  huerfanas?: DepsHuerfanas
   ventana: VentanaConsulta
   log: LogConciliacion
 }): Promise<ResultadoConciliacion> {
@@ -190,6 +208,9 @@ export async function conciliarTransaccionesWompi(deps: {
   if (deps.reembolsos) {
     r.reembolsos = await conciliarSolicitudesPendientes({ ...deps.reembolsos, saleor, ventana, log })
   }
+  if (deps.huerfanas) {
+    r.huerfanas = await cerrarHuerfanasSinCobro({ ...deps.huerfanas, saleor, ventana, log })
+  }
 
   log.info({ ...r, desde: ventana.desde, hasta: ventana.hasta }, 'Conciliación terminada')
   return r
@@ -253,6 +274,7 @@ export function crearHandlerConciliacion(deps: {
   saleor: ReportadorSaleor
   anulaciones?: DepsSolicitudes
   reembolsos?: DepsSolicitudes
+  huerfanas?: DepsHuerfanas
 }) {
   return async (req: FastifyRequest, reply: FastifyReply) => {
     if (!tokenValido(req.headers.authorization, process.env.WOMPI_CONCILIACION_TOKEN ?? '')) {

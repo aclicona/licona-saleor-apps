@@ -17,7 +17,9 @@ vi.mock('graphql-request', () => ({
 import { readFileSync } from 'node:fs'
 import { validarSubscriptions } from '@licona/webhook-utils'
 import {
+  QUERY_TRANSACCIONES_CON_ACCION_REQUERIDA,
   QUERY_TRANSACCIONES_DE_CHECKOUT,
+  listarTransaccionesConAccionRequerida,
   listarTransaccionesConSolicitud,
   obtenerTransaccionesDelCheckout,
   reportTransactionEvent,
@@ -166,5 +168,65 @@ describe('obtenerTransaccionesDelCheckout (B-2616)', () => {
   it.skipIf(!process.env.SALEOR_SCHEMA_PATH)('la query es válida contra el esquema del fork', () => {
     const esquema = readFileSync(process.env.SALEOR_SCHEMA_PATH as string, 'utf8')
     expect(validarSubscriptions([{ name: 'TransaccionesDeCheckout', query: QUERY_TRANSACCIONES_DE_CHECKOUT }], esquema)).toEqual([])
+  })
+})
+
+describe('listarTransaccionesConAccionRequerida (B-2804)', () => {
+  beforeEach(() => {
+    request.mockReset()
+    process.env.SALEOR_API_URL = 'https://saleor.test/graphql/'
+    process.env.SALEOR_APP_TOKEN = 'tok'
+  })
+  const autor = { __typename: 'App', id: 'A1' }
+  const nodoAR = (id: string) => ({
+    node: {
+      id,
+      pspReference: '',
+      createdAt: '2026-12-02T10:00:00Z',
+      createdBy: autor,
+      events: [
+        { type: 'CHARGE_ACTION_REQUIRED', pspReference: '', createdAt: '2026-12-02T10:00:01Z', amount: { amount: '50000.5' }, createdBy: autor },
+      ],
+    },
+  })
+  const paginaAR = (ids: string[], hasNextPage: boolean, endCursor: string | null = null) => ({
+    app: { id: 'A1' },
+    transactions: { pageInfo: { hasNextPage, endCursor }, edges: ids.map(nodoAR) },
+  })
+
+  it('filtra por CHARGE_ACTION_REQUIRED desde la fecha, devuelve el id de la App, mapea importes y pagina', async () => {
+    request.mockResolvedValueOnce(paginaAR(['T1'], true, 'c1')).mockResolvedValueOnce(paginaAR(['T2'], false))
+    const desde = new Date('2026-12-01T12:00:00Z')
+    const r = await listarTransaccionesConAccionRequerida({ desde })
+
+    expect(r.appId).toBe('A1')
+    expect(r.transacciones.map((t) => t.id)).toEqual(['T1', 'T2'])
+    expect(r.transacciones[0]).toMatchObject({ pspReference: '', createdBy: autor })
+    expect(r.transacciones[0].events[0]).toEqual({
+      type: 'CHARGE_ACTION_REQUIRED', pspReference: '', createdAt: '2026-12-02T10:00:01Z', amount: 50000.5, createdBy: autor,
+    })
+    expect(request.mock.calls[0][0].variables).toEqual({ desde: desde.toISOString(), after: null })
+    expect(request.mock.calls[1][0].variables.after).toBe('c1')
+    expect(QUERY_TRANSACCIONES_CON_ACCION_REQUERIDA).toContain('CHARGE_ACTION_REQUIRED')
+  })
+
+  it('respeta el tope de páginas y avisa', async () => {
+    request.mockResolvedValue(paginaAR(['T'], true, 'c'))
+    const alLlegarAlTope = vi.fn()
+    await listarTransaccionesConAccionRequerida({ desde: new Date(), alLlegarAlTope })
+    expect(request).toHaveBeenCalledTimes(MAX_PAGINAS_SOLICITUDES)
+    expect(alLlegarAlTope).toHaveBeenCalledTimes(1)
+  })
+
+  it('lanza si falla el transporte', async () => {
+    request.mockRejectedValue(new Error('red'))
+    await expect(listarTransaccionesConAccionRequerida({ desde: new Date() })).rejects.toThrow('red')
+  })
+
+  it.skipIf(!process.env.SALEOR_SCHEMA_PATH)('la query es válida contra el esquema del fork', () => {
+    const esquema = readFileSync(process.env.SALEOR_SCHEMA_PATH as string, 'utf8')
+    expect(
+      validarSubscriptions([{ name: 'TransaccionesConAccionRequerida', query: QUERY_TRANSACCIONES_CON_ACCION_REQUERIDA }], esquema),
+    ).toEqual([])
   })
 })

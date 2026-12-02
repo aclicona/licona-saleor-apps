@@ -241,6 +241,113 @@ export async function listarTransaccionesConSolicitud(params: {
   return resultado
 }
 
+// ─── Transacciones con CHARGE_ACTION_REQUIRED (B-2804) ───────────────────────
+
+export const QUERY_TRANSACCIONES_CON_ACCION_REQUERIDA = gql`
+  query TransaccionesConAccionRequerida($desde: DateTime!, $after: String) {
+    app { id }
+    transactions(
+      first: ${TAM_PAGINA_SOLICITUDES}
+      after: $after
+      where: { events: [{ type: { eq: CHARGE_ACTION_REQUIRED }, createdAt: { gte: $desde } }] }
+      sortBy: { field: CREATED_AT, direction: DESC }
+    ) {
+      pageInfo { hasNextPage endCursor }
+      edges {
+        node {
+          id
+          pspReference
+          createdAt
+          createdBy { __typename ... on App { id } }
+          events {
+            type
+            pspReference
+            createdAt
+            amount { amount }
+            createdBy { __typename ... on App { id } }
+          }
+        }
+      }
+    }
+  }
+`
+
+export interface EventoConAutor extends EventoTransaccionSaleor {
+  createdBy: AutorSaleor
+}
+
+export interface TransaccionConAccionRequerida {
+  id: string
+  /** Saleor lo declara `String!`: sin psp llega como cadena vacía. */
+  pspReference: string
+  createdAt: string
+  createdBy: AutorSaleor
+  events: EventoConAutor[]
+}
+
+export interface TransaccionesConAccionRequerida {
+  /** Id de esta App en Saleor; ausente si Saleor no lo devolvió (entonces no se cierra nada). */
+  appId?: string
+  transacciones: TransaccionConAccionRequerida[]
+}
+
+interface TransaccionesConAccionRequeridaResponse {
+  app: { id: string } | null
+  transactions: {
+    pageInfo: { hasNextPage: boolean; endCursor: string | null }
+    edges: Array<{
+      node: Omit<TransaccionConAccionRequerida, 'events'> & {
+        events: Array<Omit<EventoConAutor, 'amount'> & { amount: { amount: number | string } }>
+      }
+    }>
+  } | null
+}
+
+/**
+ * Transacciones con algún `CHARGE_ACTION_REQUIRED` creado desde `desde`, más el id de esta App, para cerrar las
+ * huérfanas sin cobro en Wompi (`conciliacion-huerfanas.ts`). NO filtra por autor ni por psp: eso lo decide el
+ * llamador. Misma paginación y tope que `listarTransaccionesConSolicitud`; lanza si falla el transporte.
+ */
+export async function listarTransaccionesConAccionRequerida(params: {
+  desde: Date
+  /** Se invoca si quedaban más páginas al llegar al tope (hay transacciones sin revisar). */
+  alLlegarAlTope?: () => void
+}): Promise<TransaccionesConAccionRequerida> {
+  const client = crearClienteSaleor()
+  const transacciones: TransaccionConAccionRequerida[] = []
+  let appId: string | undefined
+  let after: string | null = null
+
+  for (let pagina = 1; pagina <= MAX_PAGINAS_SOLICITUDES; pagina++) {
+    const data: TransaccionesConAccionRequeridaResponse = await client.request<TransaccionesConAccionRequeridaResponse>({
+      document: QUERY_TRANSACCIONES_CON_ACCION_REQUERIDA,
+      variables: { desde: params.desde.toISOString(), after },
+      signal: AbortSignal.timeout(TIMEOUT_SALEOR_MS),
+    })
+    appId = appId ?? data?.app?.id
+    const conexion = data?.transactions
+    for (const { node } of conexion?.edges ?? []) {
+      transacciones.push({
+        id: node.id,
+        pspReference: node.pspReference,
+        createdAt: node.createdAt,
+        createdBy: node.createdBy,
+        events: node.events.map((e) => ({
+          type: e.type,
+          pspReference: e.pspReference,
+          createdAt: e.createdAt,
+          amount: Number(e.amount.amount),
+          createdBy: e.createdBy,
+        })),
+      })
+    }
+    if (!conexion?.pageInfo.hasNextPage) break
+    if (pagina === MAX_PAGINAS_SOLICITUDES) params.alLlegarAlTope?.()
+    after = conexion.pageInfo.endCursor
+  }
+  return { appId, transacciones }
+}
+
 // ─── Eventos de una transacción (B-2525) ─────────────────────────────────────
 
 const EVENTOS_DE_TRANSACCION = gql`

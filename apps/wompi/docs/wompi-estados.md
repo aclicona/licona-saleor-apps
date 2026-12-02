@@ -29,8 +29,15 @@ y moneda correctos responde según la tabla de arriba con su `pspReference` y `a
 distintos (este además `log.error` «requiere revisión humana»), fallo de Wompi o plazo agotado responden
 `CHARGE_ACTION_REQUIRED` sin `pspReference`, `actions` vacío y `message` fijo. **Nunca** `CHARGE_FAILURE` sin prueba.
 El mensaje no promete conciliación: lo resuelve el aviso de Wompi si la transacción existe, o la revisión.
-**Límite conocido:** si Wompi nunca creó la transacción, no hay aviso ni conciliación que la cierre (la conciliación
-va de Wompi a Saleor) y queda pendiente en Saleor indefinidamente; seguimiento en un reporte aparte.
+**Huérfanas sin cobro (B-2804).** Si Wompi nunca creó la transacción, ni su aviso ni la conciliación Wompi→Saleor la
+ven. La cierra la conciliación periódica en sentido Saleor→Wompi (`src/lib/conciliacion-huerfanas.ts`, detalle en
+`docs/conciliacion.md` § «Huérfanas sin cobro») con `CHARGE_FAILURE`, `pspReference` sintético
+`sin-cobro:<referenciaParaWompi(id)>` y `message` fijo «Wompi no registró ningún cobro para esta transacción»,
+**solo con prueba, todas a la vez**: la creó esta App; ni ella ni ningún evento tiene `pspReference`; tiene algún
+`CHARGE_ACTION_REQUIRED` y ningún `CHARGE_SUCCESS`; su evento más reciente tiene al menos el TTL de la guardia
+(`ttlBloqueoMs()`); y `findTransactionsByReference` (llamado directo, no `buscarPorReferencia`, que confunde vacío y
+fallo) responde sin error y sin coincidencias para la referencia en sus dos formatos. Si Wompi falla no se cierra
+(B-1061); si hay alguna coincidencia tampoco (varias o importe distinto: revisión humana).
 
 ## Por qué `VOIDED → CHARGE_FAILURE` (B-411)
 
@@ -96,6 +103,13 @@ valida contra el esquema con `SALEOR_SCHEMA_PATH=<schema.graphql> pnpm --filter 
 **TTL:** 30 minutos; `WOMPI_BLOQUEO_PENDIENTE_MIN` (entero positivo; inválido → 30). El rechazo es
 `CHARGE_FAILURE` sin `pspReference`, `data` ni `actions`: para esa transacción no se creó nada en Wompi, así
 que no contradice el contrato B-1061.
+
+**El mismo TTL cierra las huérfanas (B-2804).** Una transacción con `CHARGE_ACTION_REQUIRED` sin psp y sin rastro en
+Wompi deja de bloquear al pasar el TTL; la conciliación la cierra entonces con `CHARGE_FAILURE` y psp sintético
+`sin-cobro:…` (ver «Huérfanas sin cobro» arriba). Ese fallo trae `pspReference`, así que para la guardia es
+**resultado final**: la transacción deja de ser candidata y de aparecer en el `warn` de vencidas. La edad del
+cierre se mide desde el evento más reciente (no desde el `createdAt`), así que nunca se cierra antes de que la
+guardia haya dejado de bloquearla.
 
 **Límites conocidos** (la guardia no los cubre):
 

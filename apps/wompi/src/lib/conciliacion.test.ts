@@ -379,3 +379,36 @@ describe('conciliarTransaccionesWompi — paso de reembolsos (B-1077)', () => {
     expect(r.reembolsos).toMatchObject({ errorApi: false })
   })
 })
+
+describe('conciliarTransaccionesWompi — paso de huérfanas sin cobro (B-2804)', () => {
+  const BASE = ['revisadas', 'yaReportadas', 'reportadas', 'sinMapeo', 'omitidas', 'errores', 'errorApi', 'desde', 'hasta']
+  const huerfanasCableadas = () => ({
+    saleorLector: { listarTransaccionesConAccionRequerida: vi.fn().mockResolvedValue({ appId: 'App:1', transacciones: [] }) },
+    wompi: { findTransactionsByReference: vi.fn() },
+  })
+
+  it('cableado: el paso corre con la ventana y su resultado va en el log; sin cablear no aparece', async () => {
+    const huerfanas = huerfanasCableadas()
+    const conLog = crearLog()
+    const r = await conciliarTransaccionesWompi({ wompi: fuente([]), saleor: saleor(), ventana: VENTANA, log: conLog, huerfanas })
+    expect(huerfanas.saleorLector.listarTransaccionesConAccionRequerida).toHaveBeenCalledWith(
+      expect.objectContaining({ desde: VENTANA.desde }),
+    )
+    expect(r.huerfanas).toMatchObject({ candidatas: 0, cerradas: 0, errorApi: false })
+    const [campos] = conLog.info.mock.calls.at(-1)!
+    expect(Object.keys(campos).sort()).toEqual([...BASE, 'huerfanas'].sort())
+
+    const sinLog = crearLog()
+    const sin = await conciliarTransaccionesWompi({ wompi: fuente([]), saleor: saleor(), ventana: VENTANA, log: sinLog })
+    expect(sin.huerfanas).toBeUndefined()
+  })
+
+  it('como los demás pasos, no corre si el listado de Wompi falló (Wompi caído: nada se podría comprobar)', async () => {
+    const huerfanas = huerfanasCableadas()
+    const w = { listarTransacciones: vi.fn().mockRejectedValue(new Error('Wompi caído')) }
+    const r = await conciliarTransaccionesWompi({ wompi: w, saleor: saleor(), ventana: VENTANA, log: crearLog(), huerfanas })
+    expect(r.errorApi).toBe(true)
+    expect(huerfanas.saleorLector.listarTransaccionesConAccionRequerida).not.toHaveBeenCalled()
+    expect(r.huerfanas).toBeUndefined()
+  })
+})
