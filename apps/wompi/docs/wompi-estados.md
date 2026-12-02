@@ -34,9 +34,10 @@ ven. La cierra la conciliación periódica en sentido Saleor→Wompi (`src/lib/c
 `docs/conciliacion.md` § «Huérfanas sin cobro») con `CHARGE_FAILURE`, `pspReference` sintético
 `sin-cobro:<referenciaParaWompi(id)>` y `message` fijo «Wompi no registró ningún cobro para esta transacción»,
 **solo con prueba, todas a la vez**: la creó esta App; ni ella ni ningún evento tiene `pspReference`; tiene algún
-`CHARGE_ACTION_REQUIRED` y ningún `CHARGE_SUCCESS`; su evento más reciente tiene al menos el TTL de la guardia
-(`ttlBloqueoMs()`); y `findTransactionsByReference` (llamado directo, no `buscarPorReferencia`, que confunde vacío y
-fallo) responde sin error y sin coincidencias para la referencia en sus dos formatos. Si Wompi falla no se cierra
+`CHARGE_ACTION_REQUIRED` y ningún `CHARGE_SUCCESS`; importes cobrado, autorizado y pendiente de cobro en 0; su evento
+más reciente tiene al menos el TTL de la guardia (`ttlBloqueoMs()`); y `findTransactionsByReferenceEstricta` (llamado
+directo, no `buscarPorReferencia`, que confunde vacío y fallo; lanza si no llega `data` array o llegan filas de otra
+referencia) responde sin error y sin coincidencias para la referencia en sus dos formatos. Si Wompi falla no se cierra
 (B-1061); si hay alguna coincidencia tampoco (varias o importe distinto: revisión humana).
 
 ## Por qué `VOIDED → CHARGE_FAILURE` (B-411)

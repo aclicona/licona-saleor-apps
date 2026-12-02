@@ -184,6 +184,9 @@ describe('listarTransaccionesConAccionRequerida (B-2804)', () => {
       pspReference: '',
       createdAt: '2026-12-02T10:00:00Z',
       createdBy: autor,
+      chargedAmount: { amount: '0' },
+      authorizedAmount: { amount: 0 },
+      chargePendingAmount: { amount: '1.5' },
       events: [
         { type: 'CHARGE_ACTION_REQUIRED', pspReference: '', createdAt: '2026-12-02T10:00:01Z', amount: { amount: '50000.5' }, createdBy: autor },
       ],
@@ -201,7 +204,12 @@ describe('listarTransaccionesConAccionRequerida (B-2804)', () => {
 
     expect(r.appId).toBe('A1')
     expect(r.transacciones.map((t) => t.id)).toEqual(['T1', 'T2'])
-    expect(r.transacciones[0]).toMatchObject({ pspReference: '', createdBy: autor })
+    expect(r.transacciones[0]).toMatchObject({
+      pspReference: '', createdBy: autor, chargedAmount: 0, authorizedAmount: 0, chargePendingAmount: 1.5,
+    })
+    expect(QUERY_TRANSACCIONES_CON_ACCION_REQUERIDA).toMatch(/chargedAmount \{ amount \}/)
+    expect(QUERY_TRANSACCIONES_CON_ACCION_REQUERIDA).toMatch(/authorizedAmount \{ amount \}/)
+    expect(QUERY_TRANSACCIONES_CON_ACCION_REQUERIDA).toMatch(/chargePendingAmount \{ amount \}/)
     expect(r.transacciones[0].events[0]).toEqual({
       type: 'CHARGE_ACTION_REQUIRED', pspReference: '', createdAt: '2026-12-02T10:00:01Z', amount: 50000.5, createdBy: autor,
     })

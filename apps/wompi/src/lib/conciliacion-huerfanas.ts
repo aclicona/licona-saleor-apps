@@ -13,9 +13,9 @@ import type { WompiTransaction } from './wompi-client.js'
  * Wompi→Saleor la ven, y la orden queda pendiente para siempre. Este paso recorre Saleor→Wompi y la cierra con
  * `CHARGE_FAILURE` SOLO con prueba (todas a la vez):
  *  - la creó esta App, no hay `pspReference` ni en ella ni en ningún evento, tiene algún `CHARGE_ACTION_REQUIRED`
- *    y ningún `CHARGE_SUCCESS`;
+ *    y ningún `CHARGE_SUCCESS`, y sus importes cobrado, autorizado y pendiente de cobro valen 0;
  *  - su evento más reciente tiene al menos `ttlBloqueoMs()` (el TTL de la guardia de segundo cobro);
- *  - Wompi responde sin error y sin ninguna transacción para su referencia (en los dos formatos de
+ *  - Wompi responde sin error, con `data` array y sin ninguna transacción para su referencia (en los dos formatos de
  *    `referenciaParaWompi`, por si `WOMPI_REFERENCIA_CODIFICADA` cambió desde que se creó).
  * Si Wompi falla → `sinComprobar`; si hay rastro → `conRastro` (lo resuelve el aviso, la conciliación o una persona).
  *
@@ -37,9 +37,13 @@ export interface LectorHuerfanasSaleor {
   }): Promise<TransaccionesConAccionRequerida>
 }
 
-/** El cliente de Wompi llamado DIRECTO: `buscarPorReferencia` no distingue «vacío» de «falló». */
+/**
+ * El cliente de Wompi llamado DIRECTO (`buscarPorReferencia` no distingue «vacío» de «falló») y en su variante
+ * ESTRICTA: lanza si la respuesta no trae `data` array o trae filas de otra referencia, para que solo un vacío
+ * afirmativo de Wompi cuente como «sin cobro».
+ */
 export interface ConsultorWompiReferencia {
-  findTransactionsByReference(reference: string): Promise<WompiTransaction[]>
+  findTransactionsByReferenceEstricta(reference: string): Promise<WompiTransaction[]>
 }
 
 export interface ResultadoHuerfanas {
@@ -73,6 +77,9 @@ export function seleccionarHuerfanas(
     (t) =>
       esDeLaApp(t.createdBy, appId) &&
       !t.pspReference &&
+      t.chargedAmount === 0 &&
+      t.authorizedAmount === 0 &&
+      t.chargePendingAmount === 0 &&
       t.events.every((e) => !e.pspReference && e.type !== 'CHARGE_SUCCESS') &&
       t.events.some((e) => e.type === 'CHARGE_ACTION_REQUIRED') &&
       ahora.getTime() - ultimaActividad(t) >= ttlMs,
@@ -100,8 +107,7 @@ async function comprobarEnWompi(wompi: ConsultorWompiReferencia, referencias: st
   const coincidencias: WompiTransaction[] = []
   for (const reference of referencias) {
     try {
-      const filas = await wompi.findTransactionsByReference(reference)
-      coincidencias.push(...filas.filter((f) => f.reference === reference))
+      coincidencias.push(...(await wompi.findTransactionsByReferenceEstricta(reference)))
     } catch (error) {
       return { tipo: 'fallo', error }
     }

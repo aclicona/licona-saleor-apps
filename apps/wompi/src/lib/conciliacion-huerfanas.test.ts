@@ -9,7 +9,7 @@ import {
 } from './conciliacion-huerfanas.js'
 import type { ReportadorSaleor } from './conciliacion.js'
 import type { TransaccionConAccionRequerida } from './saleor-client.js'
-import type { WompiTransaction } from './wompi-client.js'
+import { WompiClient, type WompiTransaction } from './wompi-client.js'
 
 const AHORA = new Date('2026-12-02T12:00:00Z')
 const VENTANA = { desde: new Date('2026-12-01T12:00:00Z'), hasta: AHORA }
@@ -28,6 +28,9 @@ function huerfana(parcial: Partial<TransaccionConAccionRequerida> = {}): Transac
     pspReference: '',
     createdAt: hace(120),
     createdBy: nuestra,
+    chargedAmount: 0,
+    authorizedAmount: 0,
+    chargePendingAmount: 0,
     events: [
       { type: 'CHARGE_ACTION_REQUIRED', pspReference: '', createdAt: hace(90), amount: 50000, createdBy: nuestra },
     ],
@@ -45,7 +48,7 @@ function saleor(resultado: Record<string, unknown> = {}): ReportadorSaleor {
 
 function wompi(respuesta: Partial<WompiTransaction>[] | Error = []): ConsultorWompiReferencia {
   return {
-    findTransactionsByReference: vi.fn((reference: string): Promise<WompiTransaction[]> => {
+    findTransactionsByReferenceEstricta: vi.fn((reference: string): Promise<WompiTransaction[]> => {
       if (respuesta instanceof Error) return Promise.reject(respuesta)
       return Promise.resolve(
         respuesta.map((t): WompiTransaction => ({
@@ -96,7 +99,7 @@ describe('cerrarHuerfanasSinCobro (B-2804)', () => {
 
   it('busca en Wompi la referencia en los dos formatos antes de cerrar', async () => {
     const { w } = await correr([huerfana()])
-    const consultadas = (w.findTransactionsByReference as ReturnType<typeof vi.fn>).mock.calls.map(([ref]) => ref)
+    const consultadas = (w.findTransactionsByReferenceEstricta as ReturnType<typeof vi.fn>).mock.calls.map(([ref]) => ref)
     expect(consultadas).toEqual(
       expect.arrayContaining(['TransactionItem:1', Buffer.from('TransactionItem:1', 'utf8').toString('base64url')]),
     )
@@ -122,7 +125,7 @@ describe('cerrarHuerfanasSinCobro (B-2804)', () => {
 
   it('no cierra si la búsqueda falla solo para uno de los dos formatos', async () => {
     const w: ConsultorWompiReferencia = {
-      findTransactionsByReference: vi.fn()
+      findTransactionsByReferenceEstricta: vi.fn()
         .mockResolvedValueOnce([])
         .mockRejectedValueOnce(new Error('Wompi 503')),
     }
@@ -148,7 +151,7 @@ describe('cerrarHuerfanasSinCobro (B-2804)', () => {
     })
     const { r, s, w } = await correr([t])
     expect(s.reportar).not.toHaveBeenCalled()
-    expect(w.findTransactionsByReference).not.toHaveBeenCalled()
+    expect(w.findTransactionsByReferenceEstricta).not.toHaveBeenCalled()
     expect(r.candidatas).toBe(0)
   })
 
@@ -176,8 +179,46 @@ describe('cerrarHuerfanasSinCobro (B-2804)', () => {
     })
     const { r, s, w } = await correr([conPsp, conPspEnEvento, cobrada, ajena, deUsuario, sinAccionRequerida])
     expect(s.reportar).not.toHaveBeenCalled()
-    expect(w.findTransactionsByReference).not.toHaveBeenCalled()
+    expect(w.findTransactionsByReferenceEstricta).not.toHaveBeenCalled()
     expect(r.candidatas).toBe(0)
+  })
+
+  it('ignora transacciones con importe cobrado, autorizado o pendiente de cobro', async () => {
+    const ts = [
+      huerfana({ id: 'T-cobrado', chargedAmount: 50000 }),
+      huerfana({ id: 'T-autorizado', authorizedAmount: 50000 }),
+      huerfana({ id: 'T-pendiente', chargePendingAmount: 50000 }),
+    ]
+    const { r, s, w } = await correr(ts)
+    expect(s.reportar).not.toHaveBeenCalled()
+    expect(w.findTransactionsByReferenceEstricta).not.toHaveBeenCalled()
+    expect(r.candidatas).toBe(0)
+  })
+
+  describe('con el cliente real de Wompi (fetch simulado)', () => {
+    afterEach(() => { vi.unstubAllGlobals() })
+    const cliente = () => new WompiClient({ publicKey: 'pub_test_key', privateKey: 'prv_test_key', integrityKey: 'k' })
+    const respuesta200 = (body: unknown) => vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve(body) })
+
+    it('200 con cuerpo sin data → sinComprobar, no cierra', async () => {
+      vi.stubGlobal('fetch', respuesta200({}))
+      const { r, s } = await correr([huerfana()], { w: cliente() })
+      expect(s.reportar).not.toHaveBeenCalled()
+      expect(r).toMatchObject({ cerradas: 0, sinComprobar: 1 })
+    })
+
+    it('filas que no coinciden con la referencia (filtro ignorado) → sinComprobar, no cierra', async () => {
+      vi.stubGlobal('fetch', respuesta200({ data: [{ id: 'w-x', reference: 'de-otro-comprador', amount_in_cents: 1, status: 'APPROVED' }] }))
+      const { r, s } = await correr([huerfana()], { w: cliente() })
+      expect(s.reportar).not.toHaveBeenCalled()
+      expect(r).toMatchObject({ cerradas: 0, sinComprobar: 1 })
+    })
+
+    it('data vacío en los dos formatos → cierra', async () => {
+      vi.stubGlobal('fetch', respuesta200({ data: [] }))
+      const { r } = await correr([huerfana()], { w: cliente() })
+      expect(r).toMatchObject({ cerradas: 1, sinComprobar: 0 })
+    })
   })
 
   it('sin el id de esta App no cierra nada', async () => {

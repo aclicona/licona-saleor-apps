@@ -259,6 +259,9 @@ export const QUERY_TRANSACCIONES_CON_ACCION_REQUERIDA = gql`
           pspReference
           createdAt
           createdBy { __typename ... on App { id } }
+          chargedAmount { amount }
+          authorizedAmount { amount }
+          chargePendingAmount { amount }
           events {
             type
             pspReference
@@ -282,6 +285,9 @@ export interface TransaccionConAccionRequerida {
   pspReference: string
   createdAt: string
   createdBy: AutorSaleor
+  chargedAmount: number
+  authorizedAmount: number
+  chargePendingAmount: number
   events: EventoConAutor[]
 }
 
@@ -296,7 +302,10 @@ interface TransaccionesConAccionRequeridaResponse {
   transactions: {
     pageInfo: { hasNextPage: boolean; endCursor: string | null }
     edges: Array<{
-      node: Omit<TransaccionConAccionRequerida, 'events'> & {
+      node: Omit<TransaccionConAccionRequerida, 'events' | 'chargedAmount' | 'authorizedAmount' | 'chargePendingAmount'> & {
+        chargedAmount: { amount: number | string }
+        authorizedAmount: { amount: number | string }
+        chargePendingAmount: { amount: number | string }
         events: Array<Omit<EventoConAutor, 'amount'> & { amount: { amount: number | string } }>
       }
     }>
@@ -332,6 +341,9 @@ export async function listarTransaccionesConAccionRequerida(params: {
         pspReference: node.pspReference,
         createdAt: node.createdAt,
         createdBy: node.createdBy,
+        chargedAmount: Number(node.chargedAmount.amount),
+        authorizedAmount: Number(node.authorizedAmount.amount),
+        chargePendingAmount: Number(node.chargePendingAmount.amount),
         events: node.events.map((e) => ({
           type: e.type,
           pspReference: e.pspReference,

@@ -384,7 +384,7 @@ describe('conciliarTransaccionesWompi — paso de huérfanas sin cobro (B-2804)'
   const BASE = ['revisadas', 'yaReportadas', 'reportadas', 'sinMapeo', 'omitidas', 'errores', 'errorApi', 'desde', 'hasta']
   const huerfanasCableadas = () => ({
     saleorLector: { listarTransaccionesConAccionRequerida: vi.fn().mockResolvedValue({ appId: 'App:1', transacciones: [] }) },
-    wompi: { findTransactionsByReference: vi.fn() },
+    wompi: { findTransactionsByReferenceEstricta: vi.fn() },
   })
 
   it('cableado: el paso corre con la ventana y su resultado va en el log; sin cablear no aparece', async () => {

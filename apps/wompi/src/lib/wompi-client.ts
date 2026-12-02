@@ -185,6 +185,30 @@ export class WompiClient {
   }
 
   /**
+   * Variante ESTRICTA de `findTransactionsByReference` para cerrar huérfanas (B-2804), donde «vacío» autoriza un
+   * `CHARGE_FAILURE` y por tanto tiene que ser una respuesta afirmativa de Wompi. Lanza, en vez de devolver `[]`, si
+   * la respuesta 2xx no trae `data` como array, y si trae alguna fila que no sea de esa `reference` exacta (señal de
+   * que Wompi ignoró el filtro: el vacío filtrado aquí no probaría nada). `findTransactionsByReference` no cambia.
+   */
+  async findTransactionsByReferenceEstricta(reference: string): Promise<WompiTransaction[]> {
+    const qs = new URLSearchParams({ reference })
+    const res = await this.fetchWompi(`${this.baseUrl}/transactions?${qs}`, {
+      headers: { Authorization: `Bearer ${this.config.privateKey}` },
+    })
+    if (!res.ok) throw new Error(`Wompi búsqueda por reference ${res.status}`)
+    const body = (await res.json()) as { data?: unknown }
+    if (!Array.isArray(body.data)) throw new Error('Wompi búsqueda por reference: respuesta sin data array')
+    const filas: unknown[] = body.data
+    const exactas = filas.filter(
+      (t): t is WompiTransaction => typeof t === 'object' && t !== null && (t as WompiTransaction).reference === reference,
+    )
+    if (exactas.length !== filas.length) {
+      throw new Error(`Wompi búsqueda por reference: ${filas.length - exactas.length} filas de otra referencia (¿filtro ignorado?)`)
+    }
+    return exactas
+  }
+
+  /**
    * Lista transacciones creadas en `[desde, hasta]` para la conciliación (B-412).
    *
    * `GET /transactions?from_date&until_date&page&page_size` con la llave privada, fechas `YYYY-MM-DD`

@@ -342,6 +342,37 @@ describe('WompiClient.findTransactionsByReference — búsqueda por reference (B
   })
 })
 
+describe('WompiClient.findTransactionsByReferenceEstricta — búsqueda para cerrar huérfanas (B-2804)', () => {
+  afterEach(() => { vi.unstubAllGlobals() })
+  const cuerpo = (body: unknown) => vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve(body) })
+
+  it('devuelve las coincidencias exactas y [] si data es un array vacío', async () => {
+    vi.stubGlobal('fetch', cuerpo({ data: [{ id: 'a', reference: 'ref-1' }] }))
+    expect((await crearClientePrueba().findTransactionsByReferenceEstricta('ref-1')).map((t) => t.id)).toEqual(['a'])
+    vi.stubGlobal('fetch', cuerpo({ data: [] }))
+    expect(await crearClientePrueba().findTransactionsByReferenceEstricta('ref-1')).toEqual([])
+  })
+
+  it('200 sin data array lanza: «no sé» no es «no hay ninguna»', async () => {
+    vi.stubGlobal('fetch', cuerpo({}))
+    await expect(crearClientePrueba().findTransactionsByReferenceEstricta('ref-1')).rejects.toThrow()
+    vi.stubGlobal('fetch', cuerpo({ data: { id: 'x' } }))
+    await expect(crearClientePrueba().findTransactionsByReferenceEstricta('ref-1')).rejects.toThrow()
+  })
+
+  it('filas que no son de esa referencia (filtro ignorado) lanza, aunque alguna coincida', async () => {
+    vi.stubGlobal('fetch', cuerpo({ data: [{ id: 'ajena', reference: 'otra' }] }))
+    await expect(crearClientePrueba().findTransactionsByReferenceEstricta('ref-1')).rejects.toThrow()
+    vi.stubGlobal('fetch', cuerpo({ data: [{ id: 'mia', reference: 'ref-1' }, { id: 'ajena', reference: 'otra' }] }))
+    await expect(crearClientePrueba().findTransactionsByReferenceEstricta('ref-1')).rejects.toThrow()
+  })
+
+  it('no-ok lanza', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 503 }))
+    await expect(crearClientePrueba().findTransactionsByReferenceEstricta('ref-1')).rejects.toThrow('503')
+  })
+})
+
 describe('WompiClient.createTransaction — customer_data (B-2451)', () => {
   afterEach(() => { vi.unstubAllGlobals() })
 

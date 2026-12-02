@@ -152,12 +152,14 @@ llegara a crear nada (`src/lib/conciliacion-huerfanas.ts`).
   { eq: CHARGE_ACTION_REQUIRED }, createdAt: { gte: desde } }] })` más `app { id }`) y elige las que cumplen
   **todas** las pruebas: creadas por esta App (`createdBy` = `app.id`; sin `app.id` no se cierra nada); sin
   `pspReference` en la transacción ni en ningún evento; con algún `CHARGE_ACTION_REQUIRED` y ningún `CHARGE_SUCCESS`;
-  y con el evento más reciente de hace al menos `ttlBloqueoMs()` (TTL de la guardia, `WOMPI_BLOQUEO_PENDIENTE_MIN`,
-  30 min por defecto). Por cada una llama directo a `findTransactionsByReference` con la referencia en sus dos
+  con `chargedAmount`, `authorizedAmount` y `chargePendingAmount` en 0; y con el evento más reciente de hace al menos `ttlBloqueoMs()` (TTL de la guardia, `WOMPI_BLOQUEO_PENDIENTE_MIN`,
+  30 min por defecto). Por cada una llama directo a `findTransactionsByReferenceEstricta` con la referencia en sus dos
   formatos (cruda y base64url, por si `WOMPI_REFERENCIA_CODIFICADA` cambió desde que se creó). Cero coincidencias y
   ningún error → `CHARGE_FAILURE` con el importe del último `CHARGE_ACTION_REQUIRED`, `pspReference`
   `sin-cobro:<referenciaParaWompi(id)>` y `message` fijo «Wompi no registró ningún cobro para esta transacción».
-- **Cuándo NO cierra:** la búsqueda en Wompi lanza → `sinComprobar` (`error`; la próxima corrida reintenta). Hay
+- **Cuándo NO cierra:** la búsqueda en Wompi lanza → `sinComprobar` (`error`; la próxima corrida reintenta). La
+  variante estricta también lanza si la respuesta 2xx no trae `data` como array o trae alguna fila de otra referencia
+  (Wompi ignoró el filtro): solo un vacío afirmativo de Wompi cuenta como «sin cobro» (B-1061). Hay
   alguna coincidencia → `conRastro`: una sola con el mismo importe es `warn` (la resuelven el aviso o la
   conciliación); varias o importe distinto es `error` «requiere revisión humana».
 - **Resumen:** clave opcional `huerfanas` en el resultado y en el log «Conciliación terminada», con
@@ -168,7 +170,15 @@ llegara a crear nada (`src/lib/conciliacion-huerfanas.ts`).
   guardia de segundo cobro.
 - **Límites:** una huérfana cuyo último `CHARGE_ACTION_REQUIRED` es más viejo que la ventana (24 h por defecto) no se
   ve y no se cierra. Como mucho 20 cierres por corrida (`MAX_CIERRES_POR_CORRIDA`, `warn` con `pendientes`) y 5
-  páginas de 50 transacciones en Saleor. La edad compara el reloj de la App con el `createdAt` de Saleor.
+  páginas de 50 transacciones en Saleor. Las candidatas que no se cierran (`sinComprobar`, `conRastro`) siguen
+  siéndolo en cada corrida y **ocupan el tope de 20** hasta que salen de la ventana: con 20 o más atascadas, las
+  demás no se procesan (lo delata el `warn` con `pendientes`). La edad compara el reloj de la App con el `createdAt`
+  de Saleor.
+- **Cambio de entorno o de llaves de Wompi:** antes de cambiar `WOMPI_SANDBOX` o las llaves (`WOMPI_PRIVATE_KEY` y
+  compañía) a las de otro comercio, **apagar `WOMPI_CONCILIACION_HABILITADA`** y volver a encenderla cuando el cambio
+  esté completo y las transacciones en vuelo resueltas. Con la conciliación encendida, la búsqueda por referencia
+  consultaría el otro comercio, saldría vacía y cerraría como fallidas transacciones creadas en el anterior. La app no
+  tiene otro procedimiento documentado de cambio de llaves; esta es la regla.
 - **Pendiente de verificación humana:** que el fork acepte el `CHARGE_FAILURE` con el psp sintético sobre una
   transacción cuyo único evento es `CHARGE_ACTION_REQUIRED` sin psp, y que la orden pase a no pagada, solo se puede
   comprobar con la tienda encendida. La consulta se valida contra el esquema del fork en CI (`SALEOR_SCHEMA_PATH`).
