@@ -28,6 +28,9 @@ prueba, el comprador podía pagar otra vez con la huérfana aún `PENDING` en Wo
 y moneda correctos responde según la tabla de arriba con su `pspReference` y `actions`; cero, varias, importe o moneda
 distintos (este además `log.error` «requiere revisión humana»), fallo de Wompi o plazo agotado responden
 `CHARGE_ACTION_REQUIRED` sin `pspReference`, `actions` vacío y `message` fijo. **Nunca** `CHARGE_FAILURE` sin prueba.
+El mensaje no promete conciliación: lo resuelve el aviso de Wompi si la transacción existe, o la revisión.
+**Límite conocido:** si Wompi nunca creó la transacción, no hay aviso ni conciliación que la cierre (la conciliación
+va de Wompi a Saleor) y queda pendiente en Saleor indefinidamente; seguimiento en un reporte aparte.
 
 ## Por qué `VOIDED → CHARGE_FAILURE` (B-411)
 

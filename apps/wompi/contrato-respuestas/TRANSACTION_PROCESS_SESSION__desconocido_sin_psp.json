@@ -5,6 +5,6 @@
     "result": "CHARGE_ACTION_REQUIRED",
     "amount": 3000,
     "actions": [],
-    "message": "Estado en Wompi desconocido tras un inicio ambiguo; se resolverá por conciliación"
+    "message": "Estado del pago desconocido: se resolverá con el aviso de Wompi o por revisión"
   }
 }

@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest'
+import { describe, it, expect, vi, afterEach } from 'vitest'
 import type { FastifyReply, FastifyRequest } from 'fastify'
 
 vi.mock('@licona/webhook-utils', async (importOriginal) => ({
@@ -7,7 +7,9 @@ vi.mock('@licona/webhook-utils', async (importOriginal) => ({
 }))
 vi.mock('../lib/wompi-client.js', () => ({ wompiClient: vi.fn() }))
 
+import { verifySaleorWebhook } from '@licona/webhook-utils'
 import { wompiClient } from '../lib/wompi-client.js'
+import { PLAZO_GLOBAL_MS } from '../lib/plazo.js'
 import { referenciaParaWompi } from '../lib/referencia.js'
 import { transactionProcessHandler } from './transaction-process.js'
 
@@ -73,6 +75,9 @@ describe('transactionProcessHandler — fallo transitorio al consultar Wompi (B-
 })
 
 describe('transactionProcessHandler — sin pspReference tras un inicio ambiguo (B-2618)', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
   it('busca en Wompi por la referencia derivada del id de transacción', async () => {
     const { findTransactionsByReference, getTransaction } = await correr('APPROVED', '', [])
     expect(findTransactionsByReference).toHaveBeenCalledWith(referenciaParaWompi('T'), expect.anything())
@@ -89,6 +94,20 @@ describe('transactionProcessHandler — sin pspReference tras un inicio ambiguo 
   it('DECLINED hallada responde CHARGE_FAILURE con su pspReference (rechazo con prueba)', async () => {
     const { payload } = await correr('APPROVED', '', [hallada('DECLINED')])
     expect(payload).toMatchObject({ result: 'CHARGE_FAILURE', pspReference: 'wompi-huerfana', actions: [] })
+  })
+  it.each(['ERROR', 'VOIDED'])('%s hallada responde CHARGE_FAILURE con su pspReference', async (estado) => {
+    const { payload } = await correr('APPROVED', '', [hallada(estado)])
+    expect(payload).toMatchObject({ result: 'CHARGE_FAILURE', pspReference: 'wompi-huerfana', actions: [] })
+  })
+  it('con el plazo ya agotado no consulta Wompi y responde CHARGE_ACTION_REQUIRED sin pspReference', async () => {
+    vi.useFakeTimers()
+    vi.mocked(verifySaleorWebhook).mockImplementationOnce(() => new Promise((res) => setTimeout(res, PLAZO_GLOBAL_MS + 1)) as never)
+    const promesa = correr('APPROVED', '', [hallada('APPROVED')])
+    await vi.runAllTimersAsync()
+    const { payload, findTransactionsByReference } = await promesa
+    expect(findTransactionsByReference).not.toHaveBeenCalled()
+    expect(payload).toMatchObject({ result: 'CHARGE_ACTION_REQUIRED', amount: 100, actions: [] })
+    expect(payload).not.toHaveProperty('pspReference')
   })
   it('cero coincidencias responde CHARGE_ACTION_REQUIRED sin pspReference (nunca CHARGE_FAILURE)', async () => {
     const { payload } = await correr('APPROVED', '', [])

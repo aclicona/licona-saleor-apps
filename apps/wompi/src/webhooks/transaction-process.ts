@@ -8,7 +8,7 @@ import { referenciaParaWompi } from '../lib/referencia.js'
 import { buscarPorReferencia } from '../lib/buscar-por-referencia.js'
 
 /** Mensaje fijo hacia Saleor (B-1060) cuando sin pspReference no se localiza una transacción única en Wompi. */
-const MENSAJE_SIN_PSP_DESCONOCIDO = 'Estado en Wompi desconocido tras un inicio ambiguo; se resolverá por conciliación'
+const MENSAJE_SIN_PSP_DESCONOCIDO = 'Estado del pago desconocido: se resolverá con el aviso de Wompi o por revisión'
 
 interface TransactionProcessPayload {
   transaction: { id: string; pspReference: string }
