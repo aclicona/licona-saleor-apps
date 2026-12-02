@@ -57,7 +57,8 @@ function conIndicioDeCobro(t: TransaccionDeCheckout): boolean {
 /**
  * Cobrada, o fallada con prueba: el fallo trae `pspReference`, o lo respondió esta App y la transacción no tiene
  * ningún indicio de cobro en Wompi. Un fallo de la App anterior a un reintento con la misma clave, o el
- * «Sin transacción activa» de transaction-process tras un inicio ambiguo, NO es final: decide Wompi.
+ * antiguo «Sin transacción activa» de transaction-process tras un inicio ambiguo (eventos anteriores a B-2618;
+ * desde entonces process responde ACTION_REQUIRED sin psp), NO es final: decide Wompi.
  */
 function tieneResultadoFinal(t: TransaccionDeCheckout, appId: string | undefined): boolean {
   return t.events.some(

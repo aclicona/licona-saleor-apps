@@ -1,0 +1,10 @@
+{
+  "evento": "TRANSACTION_PROCESS_SESSION",
+  "caso": "desconocido_sin_psp",
+  "respuesta": {
+    "result": "CHARGE_ACTION_REQUIRED",
+    "amount": 3000,
+    "actions": [],
+    "message": "Estado en Wompi desconocido tras un inicio ambiguo; se resolverá por conciliación"
+  }
+}

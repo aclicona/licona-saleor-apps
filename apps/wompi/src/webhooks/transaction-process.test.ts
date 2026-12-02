@@ -8,14 +8,20 @@ vi.mock('@licona/webhook-utils', async (importOriginal) => ({
 vi.mock('../lib/wompi-client.js', () => ({ wompiClient: vi.fn() }))
 
 import { wompiClient } from '../lib/wompi-client.js'
+import { referenciaParaWompi } from '../lib/referencia.js'
 import { transactionProcessHandler } from './transaction-process.js'
 
-async function correr(estadoWompi: string | Error, pspReference = 'wompi-1') {
+/** Resultado de `findTransactionsByReference` (solo se usa sin pspReference): lista o error. */
+type Busqueda = Record<string, unknown>[] | Error
+
+async function correr(estadoWompi: string | Error, pspReference = 'wompi-1', busqueda: Busqueda = []) {
   const getTransaction =
     estadoWompi instanceof Error
       ? vi.fn().mockRejectedValue(estadoWompi)
       : vi.fn().mockResolvedValue({ status: estadoWompi })
-  vi.mocked(wompiClient).mockReturnValue({ getTransaction } as unknown as ReturnType<typeof wompiClient>)
+  const findTransactionsByReference =
+    busqueda instanceof Error ? vi.fn().mockRejectedValue(busqueda) : vi.fn().mockResolvedValue(busqueda)
+  vi.mocked(wompiClient).mockReturnValue({ getTransaction, findTransactionsByReference } as unknown as ReturnType<typeof wompiClient>)
   const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), child: vi.fn() }
   log.child.mockReturnValue(log)
   const body = { transaction: { id: 'T', pspReference }, action: { amount: 100 } }
@@ -23,28 +29,38 @@ async function correr(estadoWompi: string | Error, pspReference = 'wompi-1') {
   let payload: any
   const reply = { status: () => reply, send: (p: unknown) => ((payload = p), reply) }
   await transactionProcessHandler(req, reply as unknown as FastifyReply)
-  return payload
+  return { payload, log, getTransaction, findTransactionsByReference }
 }
+
+/** Transacción de Wompi hallada por reference: 100 COP = 10 000 centavos, como el `action.amount` de `correr`. */
+const hallada = (status: string, extra: Record<string, unknown> = {}) => ({
+  id: 'wompi-huerfana',
+  status,
+  reference: referenciaParaWompi('T'),
+  amount_in_cents: 10_000,
+  currency: 'COP',
+  ...extra,
+})
 
 describe('transactionProcessHandler — actions (B-432)', () => {
   it('APPROVED responde CHARGE_SUCCESS con actions [REFUND]', async () => {
-    expect(await correr('APPROVED')).toMatchObject({ result: 'CHARGE_SUCCESS', actions: ['REFUND'] })
+    expect((await correr('APPROVED')).payload).toMatchObject({ result: 'CHARGE_SUCCESS', actions: ['REFUND'] })
   })
   it('PENDING responde CHARGE_ACTION_REQUIRED con actions []', async () => {
-    expect(await correr('PENDING')).toMatchObject({ result: 'CHARGE_ACTION_REQUIRED', actions: [] })
+    expect((await correr('PENDING')).payload).toMatchObject({ result: 'CHARGE_ACTION_REQUIRED', actions: [] })
   })
   it('DECLINED responde CHARGE_FAILURE con actions []', async () => {
-    expect(await correr('DECLINED')).toMatchObject({ result: 'CHARGE_FAILURE', actions: [] })
+    expect((await correr('DECLINED')).payload).toMatchObject({ result: 'CHARGE_FAILURE', actions: [] })
   })
   it('DECLINED conserva el pspReference en la respuesta', async () => {
-    expect(await correr('DECLINED')).toMatchObject({ result: 'CHARGE_FAILURE', pspReference: 'wompi-1' })
+    expect((await correr('DECLINED')).payload).toMatchObject({ result: 'CHARGE_FAILURE', pspReference: 'wompi-1' })
   })
 })
 
 describe('transactionProcessHandler — fallo transitorio al consultar Wompi (B-1057)', () => {
   it('si getTransaction lanza responde CHARGE_ACTION_REQUIRED (no CHARGE_FAILURE) sin filtrar el error', async () => {
     const timeout = Object.assign(new Error('timeout secreto-interno'), { name: 'AbortError' })
-    const res = await correr(timeout)
+    const res = (await correr(timeout)).payload
     expect(res).toMatchObject({
       result: 'CHARGE_ACTION_REQUIRED',
       amount: 100,
@@ -54,7 +70,47 @@ describe('transactionProcessHandler — fallo transitorio al consultar Wompi (B-
     expect(res.message).not.toContain('secreto-interno')
     expect(res.message).not.toContain('AbortError')
   })
-  it('sin pspReference responde CHARGE_FAILURE', async () => {
-    expect(await correr('APPROVED', '')).toMatchObject({ result: 'CHARGE_FAILURE', amount: 100 })
+})
+
+describe('transactionProcessHandler — sin pspReference tras un inicio ambiguo (B-2618)', () => {
+  it('busca en Wompi por la referencia derivada del id de transacción', async () => {
+    const { findTransactionsByReference, getTransaction } = await correr('APPROVED', '', [])
+    expect(findTransactionsByReference).toHaveBeenCalledWith(referenciaParaWompi('T'), expect.anything())
+    expect(getTransaction).not.toHaveBeenCalled()
+  })
+  it('APPROVED hallada con importe correcto responde CHARGE_SUCCESS con su pspReference y actions [REFUND]', async () => {
+    const { payload } = await correr('APPROVED', '', [hallada('APPROVED')])
+    expect(payload).toEqual({ result: 'CHARGE_SUCCESS', amount: 100, pspReference: 'wompi-huerfana', actions: ['REFUND'] })
+  })
+  it('PENDING hallada responde CHARGE_ACTION_REQUIRED con su pspReference', async () => {
+    const { payload } = await correr('APPROVED', '', [hallada('PENDING')])
+    expect(payload).toMatchObject({ result: 'CHARGE_ACTION_REQUIRED', pspReference: 'wompi-huerfana', actions: [] })
+  })
+  it('DECLINED hallada responde CHARGE_FAILURE con su pspReference (rechazo con prueba)', async () => {
+    const { payload } = await correr('APPROVED', '', [hallada('DECLINED')])
+    expect(payload).toMatchObject({ result: 'CHARGE_FAILURE', pspReference: 'wompi-huerfana', actions: [] })
+  })
+  it('cero coincidencias responde CHARGE_ACTION_REQUIRED sin pspReference (nunca CHARGE_FAILURE)', async () => {
+    const { payload } = await correr('APPROVED', '', [])
+    expect(payload).toMatchObject({ result: 'CHARGE_ACTION_REQUIRED', amount: 100, actions: [] })
+    expect(payload).not.toHaveProperty('pspReference')
+    expect(payload.message).toEqual(expect.any(String))
+  })
+  it('varias coincidencias responde CHARGE_ACTION_REQUIRED sin pspReference', async () => {
+    const { payload } = await correr('APPROVED', '', [hallada('APPROVED'), hallada('DECLINED', { id: 'otra' })])
+    expect(payload).toMatchObject({ result: 'CHARGE_ACTION_REQUIRED', actions: [] })
+    expect(payload).not.toHaveProperty('pspReference')
+  })
+  it('importe distinto responde CHARGE_ACTION_REQUIRED sin pspReference y pide revisión humana', async () => {
+    const { payload, log } = await correr('APPROVED', '', [hallada('APPROVED', { amount_in_cents: 999 })])
+    expect(payload).toMatchObject({ result: 'CHARGE_ACTION_REQUIRED', actions: [] })
+    expect(payload).not.toHaveProperty('pspReference')
+    expect(log.error).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('revisión humana'))
+  })
+  it('si la búsqueda lanza responde CHARGE_ACTION_REQUIRED sin filtrar el error', async () => {
+    const { payload } = await correr('APPROVED', '', Object.assign(new Error('timeout secreto-interno'), { name: 'AbortError' }))
+    expect(payload).toMatchObject({ result: 'CHARGE_ACTION_REQUIRED', amount: 100, actions: [] })
+    expect(payload).not.toHaveProperty('pspReference')
+    expect(payload.message).not.toContain('secreto-interno')
   })
 })

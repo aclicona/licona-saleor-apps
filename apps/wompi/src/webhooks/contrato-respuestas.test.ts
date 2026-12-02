@@ -103,7 +103,21 @@ const CASOS: Caso[] = [
   { evento: 'TRANSACTION_PROCESS_SESSION', caso: 'exito', handler: transactionProcessHandler, body: { transaction: TRANSACCION, action: ACCION }, cliente: { getTransaction: () => Promise.resolve(txnWompi('APPROVED')) } },
   { evento: 'TRANSACTION_PROCESS_SESSION', caso: 'fallo', handler: transactionProcessHandler, body: { transaction: TRANSACCION, action: ACCION }, cliente: { getTransaction: () => Promise.resolve(txnWompi('DECLINED')) } },
   { evento: 'TRANSACTION_PROCESS_SESSION', caso: 'pendiente', handler: transactionProcessHandler, body: { transaction: TRANSACCION, action: ACCION }, cliente: { getTransaction: () => Promise.resolve(txnWompi('PENDING')) } },
-  { evento: 'TRANSACTION_PROCESS_SESSION', caso: 'fallo_sin_psp', handler: transactionProcessHandler, body: { transaction: { ...TRANSACCION, pspReference: '' }, action: ACCION }, cliente: {} },
+  // B-2618: sin pspReference (inicio ambiguo) se busca por reference; sin prueba nunca es CHARGE_FAILURE.
+  {
+    evento: 'TRANSACTION_PROCESS_SESSION',
+    caso: 'desconocido_sin_psp',
+    handler: transactionProcessHandler,
+    body: { transaction: { ...TRANSACCION, pspReference: '' }, action: ACCION },
+    cliente: { findTransactionsByReference: () => Promise.resolve([]) },
+  },
+  {
+    evento: 'TRANSACTION_PROCESS_SESSION',
+    caso: 'localizada_aprobada',
+    handler: transactionProcessHandler,
+    body: { transaction: { ...TRANSACCION, pspReference: '' }, action: { amount: 120_000 } },
+    cliente: { findTransactionsByReference: () => Promise.resolve([txnWompi('APPROVED')]) },
+  },
   { evento: 'TRANSACTION_PROCESS_SESSION', caso: 'desconocido', handler: transactionProcessHandler, body: { transaction: TRANSACCION, action: ACCION }, cliente: { getTransaction: () => Promise.reject(rechazo(503)) } },
 
   { evento: 'TRANSACTION_CHARGE_REQUESTED', caso: 'exito', handler: transactionChargeHandler, body: { transaction: TRANSACCION, action: ACCION }, cliente: {} },

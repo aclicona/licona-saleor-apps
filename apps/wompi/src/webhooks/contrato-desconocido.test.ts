@@ -31,7 +31,14 @@ import { transactionChargeHandler } from './transaction-charge.js'
 type Handler = (req: FastifyRequest, reply: FastifyReply) => Promise<unknown>
 
 /** Llamadas del cliente de Wompi que un handler puede hacer. */
-type Llamada = 'getAcceptanceToken' | 'createTransaction' | 'getTransaction' | 'refundTransaction' | 'getRefund' | 'voidTransaction'
+type Llamada =
+  | 'getAcceptanceToken'
+  | 'createTransaction'
+  | 'getTransaction'
+  | 'findTransactionsByReference'
+  | 'refundTransaction'
+  | 'getRefund'
+  | 'voidTransaction'
 
 interface Escenario {
   /** Llamada a Wompi que falla. */
@@ -71,7 +78,15 @@ const TABLA: Record<string, Entrada> = {
   'transaction-process': {
     handler: transactionProcessHandler,
     body: { transaction: TXN, action: ACTION },
-    escenarios: [{ falla: 'getTransaction', puedeExistirEnWompi: true }],
+    escenarios: [
+      { falla: 'getTransaction', puedeExistirEnWompi: true },
+      // B-2618: sin pspReference (inicio ambiguo) se busca por reference; Wompi caído no es un rechazo.
+      {
+        falla: 'findTransactionsByReference',
+        puedeExistirEnWompi: true,
+        cuerpo: { transaction: { id: 'T', pspReference: '' } },
+      },
+    ],
   },
   'transaction-refund': {
     handler: transactionRefundHandler,
@@ -115,6 +130,7 @@ function montarCliente(falla: Llamada, error: Error) {
     getAcceptanceToken: ok('tok'),
     createTransaction: ok({ id: 'w1', redirect_url: 'https://x' }),
     getTransaction: ok({ status: 'APPROVED' }),
+    findTransactionsByReference: ok([]),
     refundTransaction: ok(ESTADO_PENDIENTE),
     getRefund: ok(ESTADO_PENDIENTE),
     voidTransaction: ok({}),

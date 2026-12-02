@@ -3,6 +3,12 @@ import { verifySaleorWebhook, SaleorWebhookError, crearPlazo } from '@licona/web
 import { wompiClient } from '../lib/wompi-client.js'
 import { accionesParaResultado } from '../lib/acciones.js'
 import { camposDeCorrelacion } from '../lib/correlacion.js'
+import { copToCents } from '../lib/money.js'
+import { referenciaParaWompi } from '../lib/referencia.js'
+import { buscarPorReferencia } from '../lib/buscar-por-referencia.js'
+
+/** Mensaje fijo hacia Saleor (B-1060) cuando sin pspReference no se localiza una transacción única en Wompi. */
+const MENSAJE_SIN_PSP_DESCONOCIDO = 'Estado en Wompi desconocido tras un inicio ambiguo; se resolverá por conciliación'
 
 interface TransactionProcessPayload {
   transaction: { id: string; pspReference: string }
@@ -44,12 +50,9 @@ export async function transactionProcessHandler(req: FastifyRequest, reply: Fast
   }
 
   const { transaction, action } = req.body as TransactionProcessPayload
-  if (!transaction.pspReference) {
-    log.warn('Sin pspReference en el payload: no hay transacción de Wompi que consultar')
-    return reply.send({ result: 'CHARGE_FAILURE', amount: action.amount, message: 'Sin transacción activa' })
-  }
 
   try {
+    if (!transaction.pspReference) return await procesarSinPsp(transaction.id, action.amount, plazo.signal, log, reply)
     const wompiTxn = await wompiClient().getTransaction(transaction.pspReference, plazo.signal)
     log.info({ estadoWompi: wompiTxn.status }, 'Estado consultado en Wompi')
     const result = WOMPI_STATUS_MAP[wompiTxn.status] ?? 'CHARGE_ACTION_REQUIRED'
@@ -69,11 +72,41 @@ export async function transactionProcessHandler(req: FastifyRequest, reply: Fast
     return reply.send({
       result: 'CHARGE_ACTION_REQUIRED',
       amount: action.amount,
-      pspReference: transaction.pspReference,
+      // Sin psp (B-2618) un fallo inesperado, p. ej. al construir el cliente, no inventa un pspReference vacío.
+      ...(transaction.pspReference ? { pspReference: transaction.pspReference } : {}),
       actions: accionesParaResultado('CHARGE_ACTION_REQUIRED'),
       message: 'Estado en Wompi desconocido por un fallo transitorio; se reintentará',
     })
   } finally {
     plazo.limpiar()
   }
+}
+
+/**
+ * B-2618: Saleor llama a process sin `pspReference` solo tras un inicio ambiguo (initialize respondió
+ * CHARGE_ACTION_REQUIRED sin psp: estado desconocido). Responder CHARGE_FAILURE sería final sin prueba (B-1061):
+ * el comprador podría pagar otra vez con la huérfana aún PENDING en Wompi. Se busca por la misma `reference` que
+ * usó initialize; una única coincidencia con importe y moneda correctos manda, y si no, ACTION_REQUIRED sin psp.
+ */
+async function procesarSinPsp(
+  transactionId: string,
+  amount: number,
+  signal: AbortSignal,
+  log: FastifyRequest['log'],
+  reply: FastifyReply,
+) {
+  const reference = referenciaParaWompi(transactionId)
+  log.warn({ reference }, 'Sin pspReference en el payload: se busca la transacción en Wompi por reference')
+  const existente = await buscarPorReferencia(wompiClient(), { reference, centavos: copToCents(amount) }, signal, log)
+  if (!existente) {
+    return reply.send({
+      result: 'CHARGE_ACTION_REQUIRED',
+      amount,
+      actions: accionesParaResultado('CHARGE_ACTION_REQUIRED'),
+      message: MENSAJE_SIN_PSP_DESCONOCIDO,
+    })
+  }
+  const result = WOMPI_STATUS_MAP[existente.status] ?? 'CHARGE_ACTION_REQUIRED'
+  log.info({ pspReference: existente.id, estadoWompi: existente.status, result }, 'Transacción localizada en Wompi por reference')
+  return reply.send({ result, amount, pspReference: existente.id, actions: accionesParaResultado(result) })
 }

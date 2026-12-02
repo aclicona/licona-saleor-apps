@@ -20,7 +20,14 @@ App. Si `getTransaction` lanza, el estado en Wompi es desconocido, no un rechazo
 transacción marcada como fallida aunque Wompi terminara aprobando. Se responde `CHARGE_ACTION_REQUIRED`
 (como `PENDING`) y lo resuelven el siguiente `transactionProcess`, el webhook entrante o la conciliación
 (`docs/conciliacion.md`). El texto del error va solo al log, nunca en el `message` hacia Saleor.
-`CHARGE_FAILURE` se reserva para el payload sin `pspReference` (no hay nada que consultar).
+**Sin `pspReference` (B-2618).** Saleor solo llama a process sin `pspReference` tras un inicio ambiguo (initialize
+respondió `CHARGE_ACTION_REQUIRED` sin psp). Antes se respondía `CHARGE_FAILURE` «Sin transacción activa»: final sin
+prueba, el comprador podía pagar otra vez con la huérfana aún `PENDING` en Wompi. Ahora se busca con
+`findTransactionsByReference(referenciaParaWompi(transaction.id))` (helper `buscarPorReferencia`,
+`src/lib/buscar-por-referencia.ts`, el mismo de initialize) dentro del plazo global: una única coincidencia con importe
+y moneda correctos responde según la tabla de arriba con su `pspReference` y `actions`; cero, varias, importe o moneda
+distintos (este además `log.error` «requiere revisión humana»), fallo de Wompi o plazo agotado responden
+`CHARGE_ACTION_REQUIRED` sin `pspReference`, `actions` vacío y `message` fijo. **Nunca** `CHARGE_FAILURE` sin prueba.
 
 ## Por qué `VOIDED → CHARGE_FAILURE` (B-411)
 
@@ -57,7 +64,8 @@ App en una transacción sin ningún indicio de cobro**. Indicio es un `pspRefere
 cualquiera de sus eventos, o un evento `CHARGE_ACTION_REQUIRED` (la respuesta de estado desconocido, que va sin
 `pspReference`). Wompi admite una sola transacción por `reference`, así que con indicio decide Wompi: cubre el
 reintento con la misma clave de idempotencia (Saleor reutiliza la transacción, que ya tenía un rechazo) y el
-«Sin transacción activa» de `transaction-process` tras un inicio ambiguo. El `CHARGE_FAILURE` sin autor ni
+antiguo «Sin transacción activa» de `transaction-process` tras un inicio ambiguo (desde B-2618 process ya no
+responde `CHARGE_FAILURE` sin psp, pero los eventos de antes siguen en la base). El `CHARGE_FAILURE` sin autor ni
 `pspReference` lo crea Saleor cuando no recibe respuesta («Failed to delivery request.»): el cobro puede
 existir, así que sigue siendo candidata.
 
