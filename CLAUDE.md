@@ -90,8 +90,12 @@ incluirlo en CI).
 **Subscriptions del manifiesto (B-382):** las `query` de suscripción son texto crudo que nada compila.
 `pnpm check:subscriptions` (tras `pnpm -r build`) las valida con `graphql.validate` contra el esquema del
 fork, cuya ruta se pasa en `SALEOR_SCHEMA_PATH`; sin la variable se omite (exit 0), con `--requerido` falla.
-Los manifiestos viven en `apps/*/src/manifest.ts` (`construirManifiesto`). Este repo NO versiona ningún esquema GraphQL de Saleor, así que el paso de CI sigue omitiéndose hasta
-publicar el del fork y fijar la variable. `eslint.config.mjs` declara los globals de Node para los `.mjs`.
+Los manifiestos viven en `apps/*/src/manifest.ts` (`construirManifiesto`). Este repo NO versiona ningún esquema GraphQL de Saleor:
+desde B-2803 el CI hace un checkout sparse de `aclicona/licona-saleor` **sin `ref`** (rama por defecto = la línea `stable/X.Y`
+vigente; un rojo puede venir del fork y no del PR: el resumen del job dice rama y SHA del esquema), exporta `SALEOR_SCHEMA_PATH`
+a `pnpm test` (así corre el test de la query de transacciones, B-2616) y corre `check:subscriptions --requerido`.
+En local: `git -C <saleor-api> show origin/stable/X.Y:saleor/graphql/schema.graphql > /tmp/schema.graphql`.
+`eslint.config.mjs` declara los globals de Node para los `.mjs`.
 **Deriva del manifiesto (B-406):** Saleor congela la `query` de suscripción al instalar la App. Al arrancar
 (con `SALEOR_APP_TOKEN` presente), cada App compara su `/api/manifest` vivo con los webhooks que Saleor tiene
 registrados (`app { webhooks { … } }`) y escribe un log `error` con la deriva si difieren
