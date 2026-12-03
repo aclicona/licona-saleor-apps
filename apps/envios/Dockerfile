@@ -24,6 +24,7 @@ COPY pnpm-lock.yaml pnpm-workspace.yaml package.json ./
 COPY packages ./packages
 COPY apps/wompi/package.json ./apps/wompi/package.json
 COPY apps/facturacion-siigo/package.json ./apps/facturacion-siigo/package.json
+COPY apps/mercadopago/package.json ./apps/mercadopago/package.json
 COPY apps/envios ./apps/envios
 
 # Install dependencies with frozen lockfile
@@ -59,6 +60,7 @@ COPY pnpm-lock.yaml pnpm-workspace.yaml package.json ./
 COPY packages ./packages
 COPY apps/wompi/package.json ./apps/wompi/package.json
 COPY apps/facturacion-siigo/package.json ./apps/facturacion-siigo/package.json
+COPY apps/mercadopago/package.json ./apps/mercadopago/package.json
 COPY apps/envios/package.json ./apps/envios/package.json
 
 # Install production dependencies only

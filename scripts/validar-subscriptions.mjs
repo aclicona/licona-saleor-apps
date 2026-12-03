@@ -22,7 +22,7 @@ if (!existsSync(ruta)) {
 const esquema = readFileSync(ruta, 'utf8')
 let fallos = 0
 
-for (const app of ['wompi', 'envios', 'facturacion-siigo']) {
+for (const app of ['wompi', 'envios', 'facturacion-siigo', 'mercadopago']) {
   const { construirManifiesto } = await import(new URL(`../apps/${app}/dist/manifest.js`, import.meta.url))
   const webhooks = construirManifiesto('http://localhost').webhooks
   const errores = validarSubscriptions(webhooks, esquema)
