@@ -118,6 +118,16 @@ export function evaluarContrato(obs: ObservacionContrato): ResultadoContrato {
   return { estado: causas.length ? 'rojo' : 'verde', causas }
 }
 
+/**
+ * Causa `sin_medida` cuando `POST /refunds` no devuelve id (B-2856): lleva el HTTP y SOLO `error.type` de Wompi
+ * (p. ej. `refund_no_creado(http 422 UNPROCESSABLE)`), nunca `reason` ni `messages`, saneado a `[A-Za-z0-9_]`.
+ */
+export function causaRefundNoCreado(httpStatus: number, cuerpo: unknown): string {
+  const tipo = (cuerpo as { error?: { type?: unknown } } | null | undefined)?.error?.type
+  const limpio = typeof tipo === 'string' ? tipo.replace(/[^A-Za-z0-9_]/g, '').slice(0, 40) : ''
+  return `refund_no_creado(http ${httpStatus}${limpio ? ` ${limpio}` : ''})`
+}
+
 /** Fila de transacción devuelta por la búsqueda por referencia (ya pasada por el refiltro del cliente). */
 export interface FilaBusqueda {
   id: string

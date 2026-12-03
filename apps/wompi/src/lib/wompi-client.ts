@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { WompiHttpError } from './wompi-error.js'
+import { etiquetaReembolso } from './etiqueta-reembolso.js'
 
 const WOMPI_SANDBOX_URL = 'https://sandbox.wompi.co/v1'
 const WOMPI_PROD_URL = 'https://production.wompi.co/v1'
@@ -259,11 +260,23 @@ export class WompiClient {
    *
    * El endpoint `POST /transactions/{id}/refund` que se usaba antes NO existe
    * (404 con cuerpo vacío, verificado contra el sandbox el 2026-10-06). El real
-   * recibe `{transaction_id, amount_in_cents}` y responde 201 con el reembolso
-   * en `PENDING`; pasa a `APPROVED` unos segundos después (`getRefund`).
+   * recibe `{transaction_id, amount_in_cents, references}` y responde 201.
    * `/transactions/{id}/void` solo anula por el monto completo.
+   *
+   * «V2» de reembolsos (B-2856): desde el 2026-12-01 el sandbox responde 422
+   * («V1 refund API is not supported in sandbox») si falta `references`; con la
+   * clave, el mismo endpoint responde 201. Se envía SIEMPRE (sandbox y producción)
+   * un único elemento determinista (`etiquetaReembolso`): el id de Saleor de la
+   * transacción saneado, o el `transactionId` de Wompi. No es idempotencia.
+   * En sandbox el reembolso llega ya `APPROVED` (o `DECLINED`); en producción la
+   * documentación lo da en `PENDING` y pasa a `APPROVED` después (`getRefund`).
    */
-  async refundTransaction(transactionId: string, amountInCents: number, plazo?: AbortSignal): Promise<WompiRefund> {
+  async refundTransaction(
+    transactionId: string,
+    amountInCents: number,
+    plazo?: AbortSignal,
+    etiqueta?: string,
+  ): Promise<WompiRefund> {
     const res = await this.fetchWompi(
       `${this.baseUrl}/refunds`,
       {
@@ -272,7 +285,11 @@ export class WompiClient {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${this.config.privateKey}`,
         },
-        body: JSON.stringify({ transaction_id: transactionId, amount_in_cents: amountInCents }),
+        body: JSON.stringify({
+          transaction_id: transactionId,
+          amount_in_cents: amountInCents,
+          references: [etiquetaReembolso(etiqueta, transactionId)],
+        }),
       },
       plazo,
     )

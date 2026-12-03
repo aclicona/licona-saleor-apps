@@ -7,6 +7,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto'
 import {
+  causaRefundNoCreado,
   combinarResultados,
   evaluarContrato,
   evaluarReferencia,
@@ -98,11 +99,15 @@ async function observar(privada: string, publica: string, integridad: string): P
 
   const ids: unknown[] = []
   for (let i = 0; i < 2; i++) {
-    const r = await llamar('POST', '/refunds', privada, { transaction_id: txId, amount_in_cents: MONTO_REEMBOLSO_CENTS })
-    ids.push(dato(r.json)?.id)
+    // B-2856: sin `references` el sandbox responde 422 «V1 refund API is not supported» desde el 2026-12-01.
+    const r = await llamar('POST', '/refunds', privada, {
+      transaction_id: txId, amount_in_cents: MONTO_REEMBOLSO_CENTS, references: ['b1100-contrato'],
+    })
+    const id = dato(r.json)?.id
+    if (id === undefined) throw new SinMedida(causaRefundNoCreado(r.status, r.json))
+    ids.push(id)
     if (i === 0) await sleep(POLL_ESPERA_MS) // created_at distintos entre sí
   }
-  if (ids.some((id) => id === undefined)) throw new SinMedida('refund_no_creado')
   await sleep(ESPERA_REFUNDS_MS)
 
   const txFinal = await llamar('GET', `/transactions/${txId}`, privada)

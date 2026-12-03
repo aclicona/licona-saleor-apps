@@ -106,13 +106,20 @@ export async function transactionRefundHandler(req: FastifyRequest, reply: Fasti
       return reply.send({ result: 'REFUND_FAILURE', amount: action.amount, message: mensajeMedioNoReembolsable(consulta) })
     }
     creditoConfirmado = consulta.veredicto === 'credito'
-    let refund = await cliente.refundTransaction(transaction.pspReference, copToCents(action.amount), plazo.signal)
+    // B-2856: el id de Saleor de la transacción va como etiqueta `references` (V2 de reembolsos de Wompi).
+    let refund = await cliente.refundTransaction(
+      transaction.pspReference,
+      copToCents(action.amount),
+      plazo.signal,
+      transaction.id,
+    )
     // Una respuesta sin `id` es id desconocido, no la cadena "undefined".
     if (refund.id != null) refundId = String(refund.id)
     log.info({ refundId: refund.id, estadoRefund: refund.status }, 'Reembolso creado en Wompi')
     if (refundId === undefined) throw new Error('Wompi creó el reembolso sin devolver id')
 
-    // Wompi crea el reembolso en PENDING y lo aprueba unos segundos después.
+    // En producción Wompi crea el reembolso en PENDING y lo aprueba unos segundos después; en el sandbox
+    // V2 (B-2856) llega ya APPROVED o DECLINED y el bucle no sondea.
     // Se sondea dentro del presupuesto del webhook síncrono de Saleor (18 s de
     // espera de respuesta: WEBHOOK_WAITING_FOR_RESPONSE_TIMEOUT).
     for (let i = 0; i < MAX_SONDEOS && esPendiente(refund.status); i++) {

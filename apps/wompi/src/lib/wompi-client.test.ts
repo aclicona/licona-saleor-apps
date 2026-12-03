@@ -158,15 +158,36 @@ describe('WompiClient.refundTransaction / getRefund (B-432)', () => {
     vi.unstubAllGlobals()
   })
 
-  it('hace POST /refunds con transaction_id y amount_in_cents', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ data: { id: 1, status: 'PENDING' } }) })
+  it('hace POST /refunds con transaction_id, amount_in_cents y references (B-2856)', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ data: { id: 1, status: 'APPROVED' } }) })
     vi.stubGlobal('fetch', fetchMock)
     const c = new WompiClient({ publicKey: 'p', privateKey: 'prv_test_key', integrityKey: 'i', sandboxMode: true })
-    await c.refundTransaction('tx-1', 300000)
+    await c.refundTransaction('tx-1', 300000, undefined, 'VHJhbnNhY3Rpb24=')
     expect(fetchMock.mock.calls[0][0]).toMatch(/\/v1\/refunds$/)
     expect(fetchMock.mock.calls[0][1].method).toBe('POST')
-    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ transaction_id: 'tx-1', amount_in_cents: 300000 })
+    expect(fetchMock.mock.calls[0][1].body).toBe(
+      JSON.stringify({ transaction_id: 'tx-1', amount_in_cents: 300000, references: ['VHJhbnNhY3Rpb24'] }),
+    )
     expect(fetchMock.mock.calls[0][1].headers.Authorization).toBe('Bearer prv_test_key')
+  })
+
+  it('references: una sola etiqueta saneada y recortada a los últimos 40 caracteres (B-2856)', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ data: { id: 1, status: 'APPROVED' } }) })
+    vi.stubGlobal('fetch', fetchMock)
+    const c = new WompiClient({ publicKey: 'p', privateKey: 'k', integrityKey: 'i', sandboxMode: true })
+    const idSaleor = 'VHJhbnNhY3Rpb25JdGVtOjAxOTM4ZjQ1LWE0YjUtNzAwMC04MDAwLTEyMzQ1Njc4OWFiYw=='
+    await c.refundTransaction('tx-1', 1000, undefined, idSaleor)
+    const { references } = JSON.parse(fetchMock.mock.calls[0][1].body)
+    expect(references).toEqual(['Q1LWE0YjUtNzAwMC04MDAwLTEyMzQ1Njc4OWFiYw'])
+    expect(references[0]).toHaveLength(40)
+  })
+
+  it('references sin etiqueta: el transaction_id de Wompi saneado, nunca [] (B-2856)', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ data: { id: 1, status: 'APPROVED' } }) })
+    vi.stubGlobal('fetch', fetchMock)
+    const c = new WompiClient({ publicKey: 'p', privateKey: 'k', integrityKey: 'i', sandboxMode: true })
+    await c.refundTransaction('12084641-1791286722-99200', 1000, undefined, '==')
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).references).toEqual(['12084641-1791286722-99200'])
   })
 
   it('un 422 expone el cuerpo parseado en WompiHttpError.cuerpo (B-2524)', async () => {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  causaRefundNoCreado,
   combinarResultados,
   evaluarContrato,
   evaluarReferencia,
@@ -206,5 +207,21 @@ describe('combinarResultados', () => {
   })
   it('sin_medida si no hay rojo pero algo no se midio', () => {
     expect(combinarResultados([v, sm])).toEqual({ estado: 'sin_medida', causas: ['b'] })
+  })
+})
+
+describe('causaRefundNoCreado (B-2856)', () => {
+  it('incluye el HTTP y el error.type de Wompi, nunca la razón', () => {
+    const cuerpo = { error: { type: 'UNPROCESSABLE', reason: 'V1 refund API is not supported in sandbox' } }
+    const causa = causaRefundNoCreado(422, cuerpo)
+    expect(causa).toBe('refund_no_creado(http 422 UNPROCESSABLE)')
+    expect(causa).not.toContain('V1')
+  })
+  it('sin cuerpo JSON o sin type: solo el HTTP', () => {
+    expect(causaRefundNoCreado(500, null)).toBe('refund_no_creado(http 500)')
+    expect(causaRefundNoCreado(422, { error: { type: 7 } })).toBe('refund_no_creado(http 422)')
+  })
+  it('sanea el type (sin espacios, tabuladores ni comas que rompan la línea TSV)', () => {
+    expect(causaRefundNoCreado(422, { error: { type: 'A B\t,C' } })).toBe('refund_no_creado(http 422 ABC)')
   })
 })

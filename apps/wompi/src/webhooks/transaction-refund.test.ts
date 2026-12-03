@@ -94,7 +94,7 @@ describe('transactionRefundHandler — POST /refunds con sondeo (B-432)', () => 
   it('crea el reembolso con el id de Wompi y el importe en centavos', async () => {
     refundTransaction.mockResolvedValue(refund('APPROVED'))
     await correr()
-    expect(refundTransaction).toHaveBeenCalledWith('12084641-1791286722-99200', 300000, expect.any(AbortSignal))
+    expect(refundTransaction).toHaveBeenCalledWith('12084641-1791286722-99200', 300000, expect.any(AbortSignal), 'T')
   })
   it('APPROVED inmediato -> REFUND_SUCCESS con pspReference = id del refund', async () => {
     refundTransaction.mockResolvedValue(refund('APPROVED'))
@@ -148,6 +148,24 @@ describe('transactionRefundHandler — POST /refunds con sondeo (B-432)', () => 
       result: 'REFUND_FAILURE',
       message: 'Sin fondos',
     })
+  })
+  it('DECLINED inmediato en el POST (V2, B-2856) -> REFUND_FAILURE final con el id, sin sondear', async () => {
+    refundTransaction.mockResolvedValue(refund('DECLINED', { status_message: 'Rechazado' }))
+    const { payload } = await correr()
+    expect(payload).toEqual({ result: 'REFUND_FAILURE', amount: 3000, pspReference: '30954', message: 'Rechazado' })
+    expect(getRefund).not.toHaveBeenCalled()
+  })
+  it('DECLINED inmediato sin status_message -> REFUND_FAILURE con mensaje genérico (B-2856)', async () => {
+    refundTransaction.mockResolvedValue(refund('DECLINED'))
+    const { payload } = await correr()
+    expect(payload).toMatchObject({ result: 'REFUND_FAILURE', message: 'Reembolso DECLINED en Wompi' })
+  })
+  it('PENDING en el POST (producción) -> se sondea con getRefund (B-2856)', async () => {
+    refundTransaction.mockResolvedValue(refund('PENDING'))
+    getRefund.mockResolvedValue(refund('APPROVED'))
+    const { payload } = await correr()
+    expect(getRefund).toHaveBeenCalledWith('30954', expect.any(AbortSignal))
+    expect(payload).toEqual({ result: 'REFUND_SUCCESS', amount: 3000, pspReference: '30954' })
   })
   it('4xx de Wompi al crear -> REFUND_FAILURE con mensaje fijo, sin el texto del error', async () => {
     refundTransaction.mockRejectedValue(new WompiHttpError('Wompi refund 422: secreto-interno', 422))
@@ -236,7 +254,8 @@ describe('transactionRefundHandler — POST /refunds con sondeo (B-432)', () => 
 })
 
 /** Llamada a Wompi que se cuelga (como un fetch sin respuesta) y solo termina si el plazo la aborta. */
-const ultimaSenal = (args: unknown[]) => args[args.length - 1] as AbortSignal
+// La señal es el último AbortSignal de los argumentos: `refundTransaction` lleva después la etiqueta (B-2856).
+const ultimaSenal = (args: unknown[]) => args.filter((a) => a instanceof AbortSignal).at(-1) as AbortSignal
 const colgada = (...args: unknown[]) => {
   const signal = ultimaSenal(args)
   return new Promise((_res, rej) => signal.addEventListener('abort', () => rej(signal.reason)))
@@ -477,6 +496,15 @@ describe('transactionRefundHandler — 422 de Wompi traducido (B-2686)', () => {
     )
     const { payload } = await correr()
     expect(payload).toMatchObject({ message: 'Wompi rechazó la solicitud de reembolso: Saldo insuficiente' })
+  })
+
+  it('422 «V1 refund API is not supported» -> REFUND_FAILURE con la razón de Wompi y sin reintento (B-2856)', async () => {
+    const reason = 'V1 refund API is not supported in sandbox'
+    refundTransaction.mockRejectedValue(new WompiHttpError('x', 422, { error: { type: 'UNPROCESSABLE', reason } }))
+    const { payload } = await correr()
+    expect(payload).toEqual({ result: 'REFUND_FAILURE', amount: 3000, message: `Wompi rechazó la solicitud de reembolso: ${reason}` })
+    expect(refundTransaction).toHaveBeenCalledTimes(1)
+    expect(getRefund).not.toHaveBeenCalled()
   })
 
   it('4xx sin cuerpo -> genérico', async () => {
