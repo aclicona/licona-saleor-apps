@@ -14,8 +14,9 @@ import { z } from 'zod'
  * aborta. El mensaje lista los NOMBRES de las variables, nunca sus valores (una
  * de ellas es la `access_key` de Siigo).
  *
- * Nota (parte 1): aunque la config esté activa y completa, el handler del webhook
- * todavía no emite nada — no existe cliente HTTP de Siigo (llega en la parte 3).
+ * Desde la parte 3 (B-2815), activa y completa EMITE facturas en Siigo al llegar
+ * ORDER_FULLY_PAID (ver `lib/orquestar-emision.ts`). `SIIGO_ENVIAR_DIAN` (por
+ * defecto apagado) decide si además se timbra ante la DIAN y se envía por correo.
  */
 
 /** Valor exacto que enciende la facturación. */
@@ -41,11 +42,20 @@ const VARIABLES_IDS_CATALOGO = [
 /** Código del producto «envío» creado en el catálogo de Siigo. */
 const VARIABLES_CODIGOS = ['SIIGO_CODIGO_ENVIO'] as const
 
+/**
+ * Si `items[].price` de la factura va con IVA incluido (duda abierta nº 1 de
+ * `providers/siigo/mapear-factura.ts`). Literal `true` o `false`, SIN valor por
+ * defecto a propósito: depende de cómo estén configurados los productos en la
+ * cuenta de Siigo y quien encienda la facturación tiene que decidirlo (parte 3).
+ */
+const VARIABLES_DECISIONES = ['SIIGO_PRECIOS_INCLUYEN_IVA'] as const
+
 /** Todas las variables obligatorias cuando la facturación está activa. */
 export const VARIABLES_REQUERIDAS = [
   ...VARIABLES_CREDENCIALES,
   ...VARIABLES_IDS_CATALOGO,
   ...VARIABLES_CODIGOS,
+  ...VARIABLES_DECISIONES,
 ] as const
 
 export interface ConfigSiigo {
@@ -58,6 +68,8 @@ export interface ConfigSiigo {
   formaPagoId: number
   impuestoIvaId: number
   codigoEnvio: string
+  /** `items[].price` con IVA incluido (`SIIGO_PRECIOS_INCLUYEN_IVA`, obligatoria). */
+  preciosIncluyenIva: boolean
   /** Si la factura se envía a la DIAN al crearla. Solo con el literal `true`. */
   enviarDian: boolean
 }
@@ -96,6 +108,7 @@ const esquemaSiigo = z.object({
   SIIGO_FORMA_PAGO_ID: enteroPositivo,
   SIIGO_IMPUESTO_IVA_ID: enteroPositivo,
   SIIGO_CODIGO_ENVIO: texto,
+  SIIGO_PRECIOS_INCLUYEN_IVA: z.enum(['true', 'false']).transform((v) => v === 'true'),
 })
 
 /** Vacío o solo espacios cuenta como ausente. */
@@ -144,6 +157,7 @@ export function cargarConfig(env: NodeJS.ProcessEnv = process.env): ConfigFactur
       formaPagoId: d.SIIGO_FORMA_PAGO_ID,
       impuestoIvaId: d.SIIGO_IMPUESTO_IVA_ID,
       codigoEnvio: d.SIIGO_CODIGO_ENVIO,
+      preciosIncluyenIva: d.SIIGO_PRECIOS_INCLUYEN_IVA,
       enviarDian: env.SIIGO_ENVIAR_DIAN === VALOR_ACTIVA,
     },
   }

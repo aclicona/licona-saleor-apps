@@ -101,6 +101,12 @@ export interface CuerpoFacturaSiigo {
   observations: string
   items: ItemFactura[]
   payments: Array<{ id: number; value: number; due_date: string }>
+  /**
+   * Timbrado ante la DIAN y envío por correo al crear (parte 3). `mapearFactura`
+   * no los pone: los añade el orquestador según `SIIGO_ENVIAR_DIAN`.
+   */
+  stamp?: { send: boolean }
+  mail?: { send: boolean }
 }
 
 export type CodigoErrorMapeo =

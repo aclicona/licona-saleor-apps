@@ -1,26 +1,53 @@
 import type { FastifyReply, FastifyRequest } from 'fastify'
 import { SaleorWebhookError, verifySaleorWebhook } from '@licona/webhook-utils'
-import type { ConfigFacturacion } from '../config.js'
+import type { ConfigFacturacion, ConfigSiigo } from '../config.js'
 import { camposDeCorrelacion } from '../lib/correlacion.js'
+import { crearOrquestadorEmision, type OrquestadorEmision } from '../lib/orquestar-emision.js'
+import { clienteSaleorDesdeEntorno, type ClienteSaleor } from '../lib/saleor-client.js'
+import { crearClienteSiigo, type ClienteSiigo } from '../providers/siigo/cliente.js'
+
+export interface ClientesEmision {
+  saleor: ClienteSaleor
+  siigo: ClienteSiigo
+}
+
+export interface OpcionesManejador {
+  /** Construye los clientes reales. Los tests inyectan dobles. */
+  construirClientes?: (siigo: ConfigSiigo) => ClientesEmision
+  /** Reloj del orquestador (tests). */
+  ahora?: () => Date
+}
+
+function clientesDesdeEntorno(siigo: ConfigSiigo): ClientesEmision {
+  return { saleor: clienteSaleorDesdeEntorno(), siigo: crearClienteSiigo(siigo) }
+}
 
 /**
  * Webhook asíncrono ORDER_FULLY_PAID (B-440).
  *
- * Parte 1: verifica la firma de Saleor (JWS/RS256 contra el JWKS, como envios y
- * wompi; NO HMAC) y responde. NO emite ninguna factura: aún no existe cliente HTTP
- * de Siigo. Por eso responde 200 con «facturación apagada» SIEMPRE, también con
- * `FACTURACION_ACTIVA=true` — en ese caso lo deja escrito en el log para que nadie
- * crea que encender el interruptor ya factura.
+ * Verifica la firma de Saleor (JWS/RS256 contra el JWKS, como envios y wompi; NO
+ * HMAC). Firma inválida → 401 (Saleor reintenta; un 401 persistente es para investigar).
  *
- * Firma inválida → 401 (Saleor reintenta; un 401 persistente es para investigar).
+ * Apagada (`FACTURACION_ACTIVA` distinto del literal `true`): 200 «apagada» sin
+ * tocar Saleor ni Siigo. Activa (parte 3, B-2815): emite con
+ * `lib/orquestar-emision.ts`, que decide el status (200, o 503 solo cuando es
+ * seguro que Saleor reintente). Los clientes se construyen la primera vez que
+ * hacen falta (perezoso): el arranque apagado no los necesita, y uno fallido se
+ * vuelve a intentar en el siguiente webhook. ⚠️ Asume UNA sola réplica (candado
+ * en memoria; ver el orquestador).
  *
- * Logs: solo orderId (correlación), estado y motivo. Nunca el cuerpo ni cabeceras.
+ * Logs: solo orderId (correlación), estado, motivos, ids de Siigo y códigos.
+ * Nunca el cuerpo, cabeceras ni datos del comprador.
  */
-export function crearManejadorOrderFullyPaid(config: ConfigFacturacion) {
+export function crearManejadorOrderFullyPaid(config: ConfigFacturacion, opciones: OpcionesManejador = {}) {
+  const construirClientes = opciones.construirClientes ?? clientesDesdeEntorno
+  let orquestador: OrquestadorEmision | null = null
+
   return async function orderFullyPaidHandler(request: FastifyRequest, reply: FastifyReply) {
     // Logger con orderId ya puesto, ANTES de verificar la firma, para que también
     // quede constancia de lo que se rechaza.
-    const log = request.log.child({ webhook: 'order-fully-paid', ...camposDeCorrelacion(request.body) })
+    const correlacion = camposDeCorrelacion(request.body)
+    const log = request.log.child({ webhook: 'order-fully-paid', ...correlacion })
     log.info('Webhook de Saleor recibido')
 
     const signature = request.headers['saleor-signature'] as string | undefined
@@ -35,18 +62,31 @@ export function crearManejadorOrderFullyPaid(config: ConfigFacturacion) {
       return reply.status(401).send({ error: 'Invalid webhook signature' })
     }
 
-    // TODO(B-440 parte 3): con la facturación activa, leer el pedido y su marca
-    // `facturacion.siigo` (lib/idempotencia.ts → decidirEmision), mapearlo
-    // (providers/siigo/mapear-factura.ts), emitir con el cliente de Siigo y
-    // escribir la marca. Hasta entonces no se emite nada, esté como esté el interruptor.
-    if (config.activa) {
-      log.warn(
-        { estado: 'apagada', interruptor: true },
-        'Facturación apagada: FACTURACION_ACTIVA=true pero esta versión aún no emite (falta el cliente de Siigo, parte 3)',
-      )
-    } else {
+    if (!config.activa) {
       log.info({ estado: 'apagada', interruptor: false }, 'Facturación apagada: no se emite factura')
+      return reply.status(200).send({ facturacion: 'apagada' })
     }
-    return reply.status(200).send({ facturacion: 'apagada' })
+
+    if (!correlacion.orderId) {
+      // Firmado pero sin order.id: reintentar no lo arregla.
+      log.error({ estado: 'omitida', motivo: 'sin_order_id' }, 'Webhook sin order.id: no se emite factura')
+      return reply.status(200).send({ facturacion: 'omitida', motivo: 'sin_order_id' })
+    }
+
+    if (!orquestador) {
+      try {
+        const clientes = construirClientes(config.siigo)
+        orquestador = crearOrquestadorEmision({ ...clientes, config: config.siigo, ahora: opciones.ahora })
+      } catch (err) {
+        log.error(
+          { estado: 'fallo_configuracion', clase: err instanceof Error ? err.name : typeof err },
+          'No se pudieron construir los clientes de Saleor/Siigo: se pide reintento',
+        )
+        return reply.status(503).send({ facturacion: 'fallo_configuracion' })
+      }
+    }
+
+    const resultado = await orquestador.emitir(correlacion.orderId, log)
+    return reply.status(resultado.status).send(resultado.cuerpo)
   }
 }

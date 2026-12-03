@@ -41,6 +41,11 @@ describe('decidirEmision — tabla completa', () => {
     expect(decidirEmision(marca(completa))).toEqual({ emitir: false, motivo: 'ya_emitida', marca: completa })
   })
 
+  it('error conserva el código del fallo (parte 3)', () => {
+    const conCodigo = { estado: 'error', intentos: 1, codigo: 'mapeo:sku_ausente' }
+    expect(decidirEmision(marca(conCodigo))).toEqual({ emitir: false, motivo: 'error_previo', marca: conCodigo })
+  })
+
   it.each([
     ['JSON corrupto', '{"estado": "emitida"'],
     ['texto plano', 'emitida'],
@@ -57,6 +62,7 @@ describe('decidirEmision — tabla completa', () => {
     ['siigoId no textual', marca({ estado: 'pendiente', intentos: 0, siigoId: 5 })],
     ['nombre no textual', marca({ estado: 'pendiente', intentos: 0, nombre: {} })],
     ['intentoEn no textual', marca({ estado: 'pendiente', intentos: 0, intentoEn: 1 })],
+    ['codigo no textual', marca({ estado: 'error', intentos: 1, codigo: 7 })],
   ])('marca ilegible (%s) → revision_humana, NUNCA emitir', (_t, cruda) => {
     expect(decidirEmision(cruda)).toEqual({
       emitir: false,

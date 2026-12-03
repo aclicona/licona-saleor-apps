@@ -7,10 +7,10 @@
  * de emitir se toma sobre una marca en el `privateMetadata` del pedido, clave
  * `facturacion.siigo`, con un JSON:
  *
- *   { estado, siigoId?, nombre?, intentoEn?, intentos }
+ *   { estado, siigoId?, nombre?, intentoEn?, intentos, codigo? }
  *
  * Esta función es PURA: decide a partir del valor crudo de la marca (string o
- * ausente). Leer y escribir la marca en Saleor es de la parte 3.
+ * ausente). Leer y escribir la marca en Saleor: `orquestar-emision.ts` (parte 3).
  *
  * Principio: ante la duda, NO emitir. Lo único que emite automáticamente es
  * «no hay marca» o `pendiente`. Una marca ilegible (JSON corrupto, estado
@@ -32,6 +32,11 @@ export interface MarcaFacturacion {
   /** ISO-8601 del último intento. */
   intentoEn?: string
   intentos: number
+  /**
+   * Código del último fallo (parte 3): `mapeo:<código>`, `siigo:<clase>:<HTTP>[:<Errors[].Code>]`.
+   * Sin datos personales: solo códigos.
+   */
+  codigo?: string
 }
 
 export type MotivoNoEmitir =
@@ -68,7 +73,12 @@ export function leerMarca(cruda: string | null | undefined): LecturaMarca {
   const d = datos as Record<string, unknown>
   if (typeof d.estado !== 'string' || !(ESTADOS as readonly string[]).includes(d.estado)) return { tipo: 'ilegible' }
   if (typeof d.intentos !== 'number' || !Number.isInteger(d.intentos) || d.intentos < 0) return { tipo: 'ilegible' }
-  if (!esTextoOpcional(d.siigoId) || !esTextoOpcional(d.nombre) || !esTextoOpcional(d.intentoEn)) {
+  if (
+    !esTextoOpcional(d.siigoId) ||
+    !esTextoOpcional(d.nombre) ||
+    !esTextoOpcional(d.intentoEn) ||
+    !esTextoOpcional(d.codigo)
+  ) {
     return { tipo: 'ilegible' }
   }
   return {
@@ -79,6 +89,7 @@ export function leerMarca(cruda: string | null | undefined): LecturaMarca {
       ...(d.siigoId !== undefined ? { siigoId: d.siigoId } : {}),
       ...(d.nombre !== undefined ? { nombre: d.nombre } : {}),
       ...(d.intentoEn !== undefined ? { intentoEn: d.intentoEn } : {}),
+      ...(d.codigo !== undefined ? { codigo: d.codigo } : {}),
     },
   }
 }

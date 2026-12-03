@@ -13,6 +13,7 @@ const COMPLETA = {
   SIIGO_FORMA_PAGO_ID: '5636',
   SIIGO_IMPUESTO_IVA_ID: '13156',
   SIIGO_CODIGO_ENVIO: 'ENVIO',
+  SIIGO_PRECIOS_INCLUYEN_IVA: 'true',
 }
 
 function errorDe(env: NodeJS.ProcessEnv): ErrorDeConfiguracion {
@@ -65,6 +66,7 @@ describe('facturación activa', () => {
         formaPagoId: 5636,
         impuestoIvaId: 13156,
         codigoEnvio: 'ENVIO',
+        preciosIncluyenIva: true,
         enviarDian: false,
       },
     })
@@ -75,6 +77,13 @@ describe('facturación activa', () => {
     const no = cargarConfig({ ...COMPLETA, SIIGO_ENVIAR_DIAN: 'TRUE' })
     expect(si.activa && si.siigo.enviarDian).toBe(true)
     expect(no.activa && no.siigo.enviarDian).toBe(false)
+  })
+
+  it('SIIGO_PRECIOS_INCLUYEN_IVA: literal true o false, nada más', () => {
+    const no = cargarConfig({ ...COMPLETA, SIIGO_PRECIOS_INCLUYEN_IVA: 'false' })
+    expect(no.activa && no.siigo.preciosIncluyenIva).toBe(false)
+    expect(errorDe({ ...COMPLETA, SIIGO_PRECIOS_INCLUYEN_IVA: 'TRUE' }).variables).toEqual(['SIIGO_PRECIOS_INCLUYEN_IVA'])
+    expect(errorDe({ ...COMPLETA, SIIGO_PRECIOS_INCLUYEN_IVA: 'si' }).variables).toEqual(['SIIGO_PRECIOS_INCLUYEN_IVA'])
   })
 
   it('respeta SIIGO_API_URL y le quita la barra final', () => {
