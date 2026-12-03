@@ -1,4 +1,4 @@
-# Mercado Pago: API, firma de notificaciones y estados (B-430 parte 2, B-2819)
+# Mercado Pago: API, firma de notificaciones y estados (B-430 partes 2-5)
 
 Consulta de la documentación oficial de Mercado Pago Colombia: **2026-12-03**. Este documento convierte en hechos
 (o en `[NV]` explícitos) lo que el plan de Fable de B-430 dejó sin verificar. Código que lo implementa:
@@ -27,6 +27,7 @@ cURL de todas las referencias de abajo).
 | Buscar pagos | `GET /v1/payments/search?external_reference=…&sort=date_created&criteria=desc` | Sí, sin `limit`/`offset` | REF`search-payments/get.md` |
 | Reembolsar | `POST /v1/payments/{id}/refunds` | Sí | REF`create-refund/post.md`; DOC`additional-settings/refunds-and-cancellations.md` |
 | Cancelar | `PUT /v1/payments/{id}` con `{"status":"cancelled"}` | Sí | REF`create-cancellation/put.md`; DOC`additional-settings/refunds-and-cancellations.md` |
+| Listar reembolsos de un pago (parte 5) | `GET /v1/payments/{id}/refunds` | Existe (consulta del 2026-12-03); **forma `[NV]`** | `https://www.mercadopago.com.co/developers/en/reference/online-payments/checkout-api-payments/get-refunds/get.md` |
 
 ### Crear preferencia
 
@@ -70,6 +71,16 @@ Sin `amount` (cuerpo vacío) es un reembolso total; con `amount`, parcial. Respu
 `amount`, `status` (`approved`, `in_process`, `rejected`, `cancelled`, `authorized`), `refund_mode`, `date_created`.
 Plazo: 180 días desde la aprobación, y la cuenta necesita saldo suficiente.
 
+Parte 5 (consulta del 2026-12-03 de `…/reference/online-payments/checkout-api-payments/create-refund/post.md`,
+`get-refunds/get.md`, `get-refund/get.md`, `create-cancellation/put.md` y `get-payment/get.md`): errores
+documentados al crear — 400/2063 (estado del pago no válido), 404/2024 (pago demasiado antiguo), 404/3024 (parcial no
+admitido), 404/4296 (ya reembolsado), 404/4293 (estado no válido), 404/2000 (pago inexistente). Todos son 4xx: el
+handler los trata como rechazo cierto. `GET /v1/payments/{id}/refunds` existe, pero **su ejemplo oficial muestra un
+objeto, no un array** `[NV]`: el cliente exige un array de reembolsos con `id` y lanza si no (la conciliación lo deja
+para revisión humana, nunca lo lee como «sin reembolsos»). `GET /v1/payments/{id}` incluye `payment_type_id`
+(`ticket` = efectivo, `bank_transfer`, `credit_card`, `debit_card`, `prepaid_card`, `digital_wallet`,
+`crypto_transfer`) y `payment_method_id`.
+
 ### Cancelar
 
 `PUT /v1/payments/{id}` con `{"status":"cancelled"}`; el campo «solo acepta el estado `cancelled`». **La doc se
@@ -86,6 +97,8 @@ con UUID v4 sugerido. **No aparece** en crear preferencia, obtener pago, búsque
 - El cliente la exige en todas sus escrituras (preferencia, reembolso, cancelación).
 - **[NV] no verificado: que MP respete la clave al crear preferencias o al cancelar** (no está documentado ahí). La
   parte 3 no puede contar con ella para no duplicar preferencias; la guardia es buscar por `external_reference`.
+- **[NV] no documentado: qué devuelve un reintento con la MISMA clave en reembolsos, ni cuánto la retiene MP.** La
+  parte 5 no reintenta: usa un UUID por petición y, si no hay respuesta, deja la decisión a la conciliación.
 
 ## Firma de las notificaciones (`x-signature`)
 
@@ -246,6 +259,115 @@ autorización separada que capturar.
 Las respuestas representativas están congeladas en `contrato-respuestas/` y pasan el validador
 `scripts/contrato-respuestas/validar.py` del repo raíz de ecommerce.
 
+## Reembolso, anulación y conciliación (parte 5, B-2822)
+
+Código: `src/webhooks/transaction-refund.ts`, `transaction-cancel.ts`, `src/lib/medio-reembolsable.ts`,
+`src/lib/referencia-reembolso.ts`, `src/lib/conciliacion.ts`, `src/lib/conciliacion-periodica.ts` y el cableado en
+`src/webhooks/sincronos.ts` (`conciliacionMercadoPago`) e `src/index.ts`. Todo detrás de `MERCADOPAGO_ACTIVA=true`:
+apagada, reembolso y anulación responden la respuesta fija «no disponible» de la parte 1 y no se arma ningún
+temporizador. Las suscripciones de reembolso y anulación piden ahora `action { amount currency }` (como la de proceso).
+
+### `TRANSACTION_REFUND_REQUESTED`
+
+El `pspReference` de una transacción cobrada es el id del pago (partes 3 y 4).
+
+1. Sin un id de pago numérico en el `pspReference`, moneda ≠ COP o importe con decimales reales → `REFUND_FAILURE`
+   sin red.
+2. Consulta previa `GET /v1/payments/{id}` con tope propio de 4 s (como wompi, B-2686). Si falla, el reembolso se
+   intenta igual. Si responde: pago de otra referencia → `REFUND_FAILURE` + revisión humana; no `approved` →
+   `REFUND_FAILURE`; medio sin reembolso por API → `REFUND_FAILURE` con el motivo (abajo); importe mayor que
+   `transaction_amount − transaction_amount_refunded` → `REFUND_FAILURE`. Nada de eso llama a crear.
+3. Si la consulta agotó el plazo global → `REFUND_FAILURE` «no hubo tiempo» (nada se creó; el operador reintenta).
+4. `POST /v1/payments/{id}/refunds` con `X-Idempotency-Key` = UUID por petición (Saleor no trae un id de la solicitud
+   y dos parciales del mismo importe son legítimos). **Total** (cuerpo vacío) solo si la consulta confirmó que el
+   importe es exactamente el del pago y no hay nada reembolsado; si no, `amount` en pesos enteros.
+
+| Respuesta de MP | A Saleor |
+|---|---|
+| reembolso `approved` | `REFUND_SUCCESS`, `pspReference` = id del reembolso |
+| `rejected` / `cancelled` | `REFUND_FAILURE` con su `pspReference` |
+| otro estado (`in_process`, `authorized`, no documentado) | asíncrona: solo `pspReference` (queda `REFUND_REQUEST`) |
+| 4xx (salvo 408/429) | `REFUND_FAILURE` «Mercado Pago rechazó el reembolso» |
+| timeout, red, 5xx, 408/429, cuerpo sin la forma documentada | asíncrona con `<pago>:reembolso-sin-id:<clave>` |
+
+El último caso es el B-1071/B-1077 de wompi: el reembolso pudo crearse, y `REFUND_FAILURE` es final en Saleor e
+invita a reembolsar dos veces. La referencia es única por petición (Saleor guarda un solo request por psp), lleva el
+id del pago (lo que consulta la conciliación) y la misma clave de idempotencia enviada (rastreable en soporte).
+
+**Medios no reembolsables por API (patrón B-2686).** `ticket` (efectivo), `bank_transfer` (PSE) y `atm` →
+`REFUND_FAILURE` «Mercado Pago no reembolsa por API los pagos en … Devuelve el dinero al comprador por transferencia y
+regístralo en el pedido como devolución manual», sin pedir nada. **`[NV]`**: la documentación oficial NO lista medios
+sin reembolso; la guía de Checkout Pro solo dice que la tarjeta de crédito se devuelve al extracto y «los demás medios,
+a la cuenta del pagador», y un comprador de efectivo o PSE no tiene por qué tener cuenta. La lista sale del plan de
+B-430; solo se aplica con evidencia positiva (un `payment_type_id` ausente o nuevo se intenta). Lo confirma B-2824.
+
+### `TRANSACTION_CANCELATION_REQUESTED`
+
+Busca los pagos por `external_reference` (el `pspReference` puede seguir siendo la preferencia) y anula con
+`PUT /v1/payments/{id}` `{"status":"cancelled"}` **solo** los `pending`/`in_process` (ruling de Fable sobre la
+contradicción de la doc), con `X-Idempotency-Key: cancelacion-<id>` (`[NV]` que MP la respete aquí).
+
+| Pagos | Respuesta |
+|---|---|
+| alguno `approved` | `CANCEL_FAILURE` «use un reembolso», sin PUT |
+| ningún `pending`/`in_process` (incluido `authorized`) | `CANCEL_FAILURE` «no hay pago pendiente», sin PUT |
+| todos los anulables quedan `cancelled` | `CANCEL_SUCCESS`, `pspReference` = id del primero |
+| búsqueda o PUT fallan, o MP no lo deja `cancelled` | `CANCEL_FAILURE` «verifique y reintente» (+ revisión humana si fue parcial) |
+
+`CANCEL_FAILURE` ante lo desconocido (a diferencia del reembolso): no mueve dinero, el pago sigue pendiente en MP y el
+operador puede reintentar. **Riesgo conocido:** anular el pago no vence la preferencia; mientras esté vigente (≈30 min
+desde el inicio) el comprador podría pagarla otra vez y la notificación lo reportaría como cobro.
+
+### Conciliación periódica
+
+**Decisión (calco de wompi, B-412):** un temporizador **en proceso** dentro de la App (`conciliacion-periodica.ts`),
+sin servicio, cron ni ruta HTTP nuevos. Wompi ya resolvió así su conciliación periódica (decisión de Andrés del
+2026-10-07 + ruling de Fable); aquí se omite su endpoint `POST /api/conciliacion/ejecutar` (menos superficie: se añade
+si hace falta). Solo se arma con la App encendida, tras `listen`, cada `MERCADOPAGO_CONCILIACION_INTERVALO_MINUTOS`
+(15 por defecto; `0` = apagada; un valor inválido usa 15 y avisa). Primera corrida a los 30 s; el siguiente tick se
+arma al TERMINAR la corrida (nunca dos a la vez en el proceso); `unref()`. Sin `SALEOR_API_URL`/`SALEOR_APP_TOKEN` se
+salta la corrida con un aviso. Con varias réplicas las corridas se duplican sin daño: Saleor deduplica
+`transactionEventReport` (transacción + psp + tipo + importe). La conciliación nunca lanza.
+
+Lee de Saleor (no de MP: la búsqueda de MP solo filtra por `external_reference`) las transacciones de los últimos 7 días
+(un pago en efectivo queda pendiente días), 5 páginas de 50 como mucho, y procesa en serie hasta 20 por paso. Solo
+toca transacciones **creadas por esta App** (`createdBy.id` = `app.id`): con HANDLE_PAYMENTS se ven también las de
+wompi.
+
+**Paso 1 — cobros abiertos** (algún `CHARGE_ACTION_REQUIRED`, `chargedAmount` 0, sin `CHARGE_SUCCESS` ni
+`CHARGE_FAILURE`). `GET /v1/payments/search?external_reference=…`:
+
+| Pagos | Acción |
+|---|---|
+| `approved` con el importe pedido (`CHARGE_REQUEST` único) y COP | `CHARGE_SUCCESS`, psp = id del pago (notificación perdida); varios → el más reciente + revisión humana |
+| `approved` con otro importe o moneda | revisión humana, nada |
+| `pending` / `in_process` / `authorized` | nada (p. ej. efectivo sin pagar) |
+| `in_mediation` / `charged_back` / `refunded` / desconocido, sin aprobado | revisión humana, nada |
+| ninguno o solo `rejected`/`cancelled`, preferencia vencida | `CHARGE_FAILURE` «la preferencia venció sin un pago aprobado», psp = la preferencia (o `sin-cobro:<referencia>`) |
+| ídem, aún vigente | nada |
+| la búsqueda falla | nada (reintenta la próxima corrida); más de una página → revisión humana |
+
+«Vencida» = primer `CHARGE_ACTION_REQUIRED` (cuando se creó la preferencia con vigencia de 30 min) + 30 min de margen
+(`MARGEN_CIERRE_MS`, cubre un pago en curso al vencer). Es el cierre que el ruling de Fable dejó a la conciliación:
+`rejected` no es final mientras la preferencia viva. El paso 1 también hace visible en Saleor un segundo pago aprobado
+de otra transacción del mismo checkout (el «riesgo conocido» de la guardia): queda como cobro reembolsable.
+
+**Paso 2 — reembolsos pendientes** (`REFUND_REQUEST` sin `REFUND_SUCCESS`/`REFUND_FAILURE` con el mismo psp y
+`refundPendingAmount` > 0). `GET /v1/payments/{pago}/refunds`:
+
+- psp = id del reembolso: se busca en los reembolsos de los pagos cobrados (`CHARGE_SUCCESS`) de la transacción.
+  `approved` → `REFUND_SUCCESS`; `rejected`/`cancelled` → `REFUND_FAILURE`; otro → espera (aviso de revisión pasada
+  1 h); no aparece → revisión humana.
+- psp = `<pago>:reembolso-sin-id:<clave>`: se casa con los reembolsos del pago que Saleor no conoce, del mismo importe
+  y creados entre 2 min antes y plazo + 2 min después del request. Uno → su estado decide. Varios, uno sin fecha, u
+  otro sin-id abierto del mismo importe → revisión humana (nunca se adivina). Ninguno: dentro de 1 h
+  (`MARGEN_REEMBOLSO_MS`) espera; pasada, `REFUND_FAILURE` «Mercado Pago no registró el reembolso» (no existe en MP y
+  el operador puede volver a pedirlo). A diferencia de wompi (que lo deja a revisión humana), aquí el listado de
+  reembolsos del pago es la fuente directa; si su forma no es la esperada, el cliente lanza y no se cierra nada.
+
+El cierre lleva el MISMO psp e importe que el request (si no, Saleor responde INCORRECT_DETAILS). Mensajes fijos;
+logs con ids, estados documentados, importes y motivo, nunca el pago ni el reembolso crudos.
+
 ## Lo que sigue sin verificar
 
 - `[NV]` Idempotencia de `X-Idempotency-Key` en preferencias y cancelación: no documentada ahí. Si MP la ignora al
@@ -256,5 +378,8 @@ Las respuestas representativas están congeladas en `contrato-respuestas/` y pas
 - `[NV]` Que MP acepte `external_reference` con la forma `saleor-<uuid>` y las `back_urls` con `=` en la ruta (el ID
   global de Saleor): cumple la regla documentada, pero nunca se ha enviado a la API real.
 - `[NV]` Pesos enteros obligatorios en COP: no hay regla oficial (ver arriba).
-- `[NV]` Comportamiento real de todo lo anterior contra la API: esta parte no hace ninguna llamada real. Lo confirmará la
+- `[NV]` (parte 5) Medios sin reembolso por API (`ticket`, `bank_transfer`, `atm`): no documentado; ver arriba.
+- `[NV]` (parte 5) Forma de `GET /v1/payments/{id}/refunds` (el ejemplo oficial muestra un objeto; se exige un array).
+- `[NV]` (parte 5) Reintentos con la misma `X-Idempotency-Key` en reembolsos y su retención: no documentados.
+- `[NV]` Comportamiento real de todo lo anterior contra la API: ninguna parte hace llamadas reales. Lo confirmará la
   cuenta de pruebas de Mercado Pago (B-2824, Andrés).

@@ -123,7 +123,7 @@ export function construirManifiesto(APP_URL: string) {
   event {
     ... on TransactionRefundRequested {
       transaction { id pspReference }
-      action { amount }
+      action { amount currency }
     }
   }
 }`,
@@ -137,7 +137,7 @@ export function construirManifiesto(APP_URL: string) {
   event {
     ... on TransactionCancelationRequested {
       transaction { id pspReference }
-      action { amount }
+      action { amount currency }
     }
   }
 }`,

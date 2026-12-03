@@ -44,16 +44,22 @@ describe('manifiesto de mercadopago', () => {
 
   const PROCESO = EVENTOS.indexOf('TRANSACTION_PROCESS_SESSION')
 
-  it('las subscriptions son literalmente las de wompi salvo inicio y proceso (contrato ya probado contra el fork)', () => {
+  const REEMBOLSO = EVENTOS.indexOf('TRANSACTION_REFUND_REQUESTED')
+  const ANULACION = EVENTOS.indexOf('TRANSACTION_CANCELATION_REQUESTED')
+  const CON_MONEDA = [PROCESO, REEMBOLSO, ANULACION]
+
+  it('las subscriptions son literalmente las de wompi salvo inicio, proceso, reembolso y anulación (contrato ya probado contra el fork)', () => {
     expect(queriesWompi).toHaveLength(6)
-    const resto = (qs: string[]) => qs.filter((_q, i) => i !== INICIO && i !== PROCESO)
+    const resto = (qs: string[]) => qs.filter((_q, i) => i !== INICIO && !CON_MONEDA.includes(i))
     expect(resto(m.webhooks.map((w) => w.query))).toEqual(resto(queriesWompi))
   })
 
-  it('la de proceso es la de wompi más action.currency (L-2: el éxito exige COP)', () => {
-    const q = m.webhooks[PROCESO]!.query
+  // L-2 (parte 3): el éxito del proceso exige COP. Parte 5 (B-2822): el reembolso parcial envía el importe en pesos
+  // y exige COP; la anulación la pide por simetría (mismo `action`).
+  it.each(CON_MONEDA.map((i) => [EVENTOS[i]!, i] as const))('la de %s es la de wompi más action.currency', (_evento, i) => {
+    const q = m.webhooks[i]!.query
     expect(q).toContain('action { amount currency }')
-    expect(q.replace('action { amount currency }', 'action { amount }')).toBe(queriesWompi[PROCESO])
+    expect(q.replace('action { amount currency }', 'action { amount }')).toBe(queriesWompi[i])
   })
 
   it('la de inicio es la de wompi más lo que lee la guardia de segundo cobro (B-2820)', () => {

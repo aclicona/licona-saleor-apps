@@ -15,8 +15,9 @@ import { z } from 'zod'
  * valores (una de ellas es el access token de Mercado Pago).
  *
  * Con la App activa (parte 3, B-2820) TRANSACTION_INITIALIZE/PROCESS_SESSION ya crean y consultan
- * preferencias de Checkout Pro; reembolso, anulación y la pasarela en el checkout siguen respondiendo
- * «no disponible» hasta las partes 5 y 6. Activa exige además `APP_URL` y `STOREFRONT_URL` https (Mercado
+ * preferencias de Checkout Pro; desde la parte 5 (B-2822) también reembolsan, anulan y concilian
+ * (`MERCADOPAGO_CONCILIACION_INTERVALO_MINUTOS`, opcional: 15 por defecto, 0 = apagada; se lee en `index.ts`). La
+ * pasarela en el checkout sigue respondiendo «no disponible» hasta la parte 6. Activa exige además `APP_URL` y `STOREFRONT_URL` https (Mercado
  * Pago descarta las URLs http): si faltan o no lo son, el arranque se aborta nombrándolas.
  */
 

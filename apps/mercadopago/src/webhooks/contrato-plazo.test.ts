@@ -31,7 +31,8 @@ const sincronos = webhooksSincronos(construirManifiesto('https://app.test').webh
 const TX_ID = Buffer.from('TransactionItem:5f0c2a1e-8b7d-4c3a-9e21-0a1b2c3d4e5f').toString('base64')
 /** Cuerpo con el que initialize y process sí llegan a llamar a Mercado Pago. */
 const CUERPO_COMPLETO = {
-  transaction: { id: TX_ID, pspReference: 'pref-1' },
+  // pspReference numérico: el reembolso solo llama a Mercado Pago sobre el id de un pago.
+  transaction: { id: TX_ID, pspReference: '1234567890' },
   sourceObject: { id: Buffer.from('Checkout:1').toString('base64'), transactions: [] },
   action: { amount: 3000, currency: 'COP' },
 }
@@ -89,12 +90,25 @@ describe('contrato «los webhooks síncronos responden dentro del plazo» (B-108
   })
 
   it('todo handler síncrono se construye sobre el esqueleto común', () => {
-    for (const archivo of ['manejador-apagado.ts', 'transaction-initialize.ts', 'transaction-process.ts', 'transaction-charge.ts']) {
+    for (const archivo of [
+      'manejador-apagado.ts',
+      'transaction-initialize.ts',
+      'transaction-process.ts',
+      'transaction-charge.ts',
+      'transaction-refund.ts',
+      'transaction-cancel.ts',
+    ]) {
       expect(readFileSync(new URL(`./${archivo}`, import.meta.url), 'utf8')).toMatch(/crearManejadorFirmado\(/)
     }
   })
 
-  for (const ruta of ['/api/webhooks/transaction-initialize-session', '/api/webhooks/transaction-process-session']) {
+  for (const ruta of [
+    '/api/webhooks/transaction-initialize-session',
+    '/api/webhooks/transaction-process-session',
+    // Parte 5 (B-2822): reembolso (consulta previa con tope propio + creación) y anulación (búsqueda + PUT).
+    '/api/webhooks/transaction-refund-requested',
+    '/api/webhooks/transaction-cancelation-requested',
+  ]) {
     for (const firmaMs of [0, 5_000]) {
       it(`${ruta} [firma ${firmaMs} ms, Mercado Pago colgado] -> responde dentro del plazo`, async () => {
         const alMs = await respuestaAlMs(ruta, firmaMs, CUERPO_COMPLETO)

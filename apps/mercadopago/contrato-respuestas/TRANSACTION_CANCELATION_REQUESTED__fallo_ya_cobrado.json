@@ -1,0 +1,9 @@
+{
+  "evento": "TRANSACTION_CANCELATION_REQUESTED",
+  "caso": "fallo_ya_cobrado",
+  "respuesta": {
+    "result": "CANCEL_FAILURE",
+    "amount": 120000,
+    "message": "El pago ya está aprobado en Mercado Pago: use un reembolso"
+  }
+}

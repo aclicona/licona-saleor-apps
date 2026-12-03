@@ -1,0 +1,7 @@
+{
+  "evento": "TRANSACTION_REFUND_REQUESTED",
+  "caso": "asincrono_en_proceso",
+  "respuesta": {
+    "pspReference": "2000002"
+  }
+}

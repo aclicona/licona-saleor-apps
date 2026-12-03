@@ -57,3 +57,16 @@ export const MENSAJE_SIN_CAPTURA = 'Mercado Pago cobra al pagar: no hay autoriza
 export function accionesParaResultado(result: string): Array<'REFUND'> {
   return result === 'CHARGE_SUCCESS' ? ['REFUND'] : []
 }
+
+// ── Parte 5 (B-2822): mensajes fijos de reembolso y anulación con el interruptor encendido ─────────────────────
+
+export const MENSAJE_REEMBOLSO_SIN_PAGO = 'No hay un pago aprobado de Mercado Pago que reembolsar'
+export const MENSAJE_PAGO_NO_REEMBOLSABLE = 'El pago no está aprobado en Mercado Pago: no se puede reembolsar'
+export const MENSAJE_PAGO_AJENO = 'El pago de Mercado Pago no corresponde a esta transacción: no se reembolsa'
+export const MENSAJE_REEMBOLSO_EXCEDE = 'El importe supera lo que queda por reembolsar en Mercado Pago'
+export const MENSAJE_REEMBOLSO_RECHAZADO = 'Mercado Pago rechazó el reembolso; no se movió dinero'
+export const MENSAJE_REEMBOLSO_NO_APROBADO = 'Mercado Pago no aprobó el reembolso'
+export const MENSAJE_REEMBOLSO_SIN_TIEMPO = 'No hubo tiempo de pedir el reembolso a Mercado Pago; no se movió dinero, reintente'
+export const MENSAJE_ANULACION_COBRADO = 'El pago ya está aprobado en Mercado Pago: use un reembolso'
+export const MENSAJE_ANULACION_SIN_PENDIENTE = 'No hay un pago pendiente en Mercado Pago que anular'
+export const MENSAJE_ANULACION_FALLIDA = 'No se pudo anular el pago en Mercado Pago; verifique su estado y reintente'

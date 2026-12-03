@@ -1,0 +1,9 @@
+{
+  "evento": "TRANSACTION_CANCELATION_REQUESTED",
+  "caso": "exito",
+  "respuesta": {
+    "result": "CANCEL_SUCCESS",
+    "amount": 120000,
+    "pspReference": "1234567890"
+  }
+}

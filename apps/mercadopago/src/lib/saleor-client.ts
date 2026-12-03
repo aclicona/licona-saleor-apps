@@ -109,19 +109,117 @@ export interface ResultadoReporte {
   errors: ErrorEventoSaleor[]
 }
 
+/** Tipos de evento que esta App reporta: cobro (partes 4 y 5) y cierres de la conciliación (parte 5, B-2822). */
+export type TipoEventoReportado = 'CHARGE_SUCCESS' | 'CHARGE_FAILURE' | 'REFUND_SUCCESS' | 'REFUND_FAILURE'
+
 export interface ParamsReporte {
   transactionId: string
-  type: 'CHARGE_SUCCESS'
+  type: TipoEventoReportado
   amount: number
   pspReference: string
   message: string
-  availableActions: Array<'REFUND'>
+  /** Omitido: Saleor conserva las acciones que ya tenía la transacción. */
+  availableActions?: Array<'REFUND'>
 }
 
-/** Lo que el handler de notificaciones necesita de Saleor; un doble de prueba la cumple sin red. */
+// ─── Listados de la conciliación (B-430 parte 5, B-2822) ─────────────────────────────────────────────────────
+
+/** Tamaño de página y tope de páginas (los de wompi, `TAM_PAGINA_SOLICITUDES`/`MAX_PAGINAS_SOLICITUDES`). */
+export const TAM_PAGINA = 50
+export const MAX_PAGINAS = 5
+
+export type AutorSaleor = { __typename: string; id?: string } | null
+
+export interface EventoConFecha extends EventoSaleor {
+  createdAt: string
+}
+
+/** Transacción candidata de la conciliación, con lo que necesita para decidir sin otra consulta. */
+export interface TransaccionConciliable {
+  id: string
+  /** Saleor lo declara `String!`: sin psp llega como cadena vacía. */
+  pspReference: string
+  createdAt: string
+  createdBy: AutorSaleor
+  chargedAmount: number
+  refundPendingAmount: number
+  events: EventoConFecha[]
+}
+
+export interface ListadoConciliacion {
+  /** Id de esta App en Saleor; ausente si Saleor no lo devolvió (entonces no se toca nada). */
+  appId?: string
+  transacciones: TransaccionConciliable[]
+}
+
+export interface ParamsListado {
+  desde: Date
+  /** Se invoca si quedaban más páginas al llegar al tope (hay transacciones sin revisar). */
+  alLlegarAlTope?: () => void
+}
+
+/**
+ * Las de wompi (`QUERY_TRANSACCIONES_CON_ACCION_REQUERIDA`, `TransaccionesConSolicitud`, validadas contra el fork) con
+ * el tipo de evento escrito en el documento y los campos que usa la conciliación. El filtro `events` exige Saleor ≥
+ * 3.23. NO filtra por autor: el permiso HANDLE_PAYMENTS deja ver transacciones de otras Apps (wompi), y lo descarta el
+ * llamador comparando `createdBy` con `app.id`.
+ */
+// Dos literales y no una plantilla común: `scripts/contrato-mutaciones/validar.py` (repo raíz) solo resuelve
+// interpolaciones de constantes del archivo; con el tipo interpolado el documento quedaría sin medir.
+export const QUERY_TRANSACCIONES_ABIERTAS = `query TransaccionesAbiertasMercadoPago($desde: DateTime!, $after: String) {
+    app { id }
+    transactions(
+      first: ${TAM_PAGINA}
+      after: $after
+      where: { events: [{ type: { eq: CHARGE_ACTION_REQUIRED }, createdAt: { gte: $desde } }] }
+      sortBy: { field: CREATED_AT, direction: DESC }
+    ) {
+      pageInfo { hasNextPage endCursor }
+      edges {
+        node {
+          id
+          pspReference
+          createdAt
+          createdBy { __typename ... on App { id } }
+          chargedAmount { amount }
+          refundPendingAmount { amount }
+          events { type pspReference createdAt amount { amount currency } }
+        }
+      }
+    }
+  }`
+
+export const QUERY_TRANSACCIONES_CON_REEMBOLSO = `query TransaccionesConReembolsoMercadoPago($desde: DateTime!, $after: String) {
+    app { id }
+    transactions(
+      first: ${TAM_PAGINA}
+      after: $after
+      where: { events: [{ type: { eq: REFUND_REQUEST }, createdAt: { gte: $desde } }] }
+      sortBy: { field: CREATED_AT, direction: DESC }
+    ) {
+      pageInfo { hasNextPage endCursor }
+      edges {
+        node {
+          id
+          pspReference
+          createdAt
+          createdBy { __typename ... on App { id } }
+          chargedAmount { amount }
+          refundPendingAmount { amount }
+          events { type pspReference createdAt amount { amount currency } }
+        }
+      }
+    }
+  }`
+
+/** Lo que el handler de notificaciones y la conciliación necesitan de Saleor; un doble de prueba la cumple sin red. */
 export interface ClienteSaleor {
   obtenerEventosTransaccion(transactionId: string, plazo?: AbortSignal): Promise<EventoSaleor[] | null>
   reportarEvento(params: ParamsReporte, plazo?: AbortSignal): Promise<ResultadoReporte>
+  /** Transacciones con algún `CHARGE_ACTION_REQUIRED` desde `desde`. Lanza si falla el transporte. */
+  listarTransaccionesAbiertas(params: ParamsListado): Promise<ListadoConciliacion>
+  /** Transacciones con algún `REFUND_REQUEST` desde `desde`. Lanza si falla el transporte. */
+  listarTransaccionesConReembolso(params: ParamsListado): Promise<ListadoConciliacion>
 }
 
 interface RespuestaGraphQL {
@@ -138,6 +236,37 @@ function esAutenticacion(errores: RespuestaGraphQL['errors']): boolean {
     const codigo = e?.extensions?.exception?.code
     return typeof codigo === 'string' && CODIGOS_AUTENTICACION.has(codigo)
   })
+}
+
+const texto = (v: unknown): string | null => (typeof v === 'string' ? v : null)
+
+function aEvento(e: unknown): EventoConFecha {
+  const monto = prop(e, 'amount')
+  return {
+    type: texto(prop(e, 'type')) ?? '',
+    pspReference: texto(prop(e, 'pspReference')),
+    createdAt: texto(prop(e, 'createdAt')) ?? '',
+    amount: Number(prop(monto, 'amount')),
+    currency: texto(prop(monto, 'currency')),
+  }
+}
+
+function aTransaccion(node: unknown): TransaccionConciliable {
+  const autor = prop(node, 'createdBy')
+  const eventos = prop(node, 'events')
+  if (!Array.isArray(eventos)) throw new SaleorNoAtendio('Saleor devolvió una transacción sin eventos', false)
+  return {
+    id: texto(prop(node, 'id')) ?? '',
+    pspReference: texto(prop(node, 'pspReference')) ?? '',
+    createdAt: texto(prop(node, 'createdAt')) ?? '',
+    createdBy:
+      typeof autor === 'object' && autor !== null
+        ? { __typename: texto(prop(autor, '__typename')) ?? '', ...(texto(prop(autor, 'id')) ? { id: texto(prop(autor, 'id'))! } : {}) }
+        : null,
+    chargedAmount: Number(prop(prop(node, 'chargedAmount'), 'amount')),
+    refundPendingAmount: Number(prop(prop(node, 'refundPendingAmount'), 'amount')),
+    events: eventos.map(aEvento),
+  }
 }
 
 export function crearClienteSaleor({ apiUrl, token, fetchFn = fetch }: SaleorConfig): ClienteSaleor {
@@ -166,6 +295,26 @@ export function crearClienteSaleor({ apiUrl, token, fetchFn = fetch }: SaleorCon
       throw new SaleorNoAtendio('Saleor respondió con errores GraphQL', esAutenticacion(json.errors))
     }
     return json.data
+  }
+
+  /** Pagina hasta `MAX_PAGINAS`; lanza si falla el transporte o la forma (un listado raro no es «nada que hacer»). */
+  async function listar(documento: string, params: ParamsListado): Promise<ListadoConciliacion> {
+    const transacciones: TransaccionConciliable[] = []
+    let appId: string | undefined
+    let after: string | null = null
+    for (let pagina = 1; pagina <= MAX_PAGINAS; pagina++) {
+      const data = await peticion(documento, { desde: params.desde.toISOString(), after })
+      appId = appId ?? texto(prop(prop(data, 'app'), 'id')) ?? undefined
+      const conexion = prop(data, 'transactions')
+      const aristas = prop(conexion, 'edges')
+      if (!Array.isArray(aristas)) throw new SaleorNoAtendio('Saleor devolvió un listado de transacciones sin la forma esperada', false)
+      for (const arista of aristas) transacciones.push(aTransaccion(prop(arista, 'node')))
+      const info = prop(conexion, 'pageInfo')
+      if (prop(info, 'hasNextPage') !== true) break
+      if (pagina === MAX_PAGINAS) params.alLlegarAlTope?.()
+      after = texto(prop(info, 'endCursor'))
+    }
+    return { ...(appId ? { appId } : {}), transacciones }
   }
 
   return {
@@ -198,7 +347,7 @@ export function crearClienteSaleor({ apiUrl, token, fetchFn = fetch }: SaleorCon
           amount: params.amount.toString(),
           pspReference: params.pspReference,
           message: params.message,
-          availableActions: params.availableActions,
+          ...(params.availableActions === undefined ? {} : { availableActions: params.availableActions }),
         },
         plazo,
       )
@@ -209,5 +358,8 @@ export function crearClienteSaleor({ apiUrl, token, fetchFn = fetch }: SaleorCon
         errors: Array.isArray(errores) ? (errores as ErrorEventoSaleor[]) : [],
       }
     },
+
+    listarTransaccionesAbiertas: (params) => listar(QUERY_TRANSACCIONES_ABIERTAS, params),
+    listarTransaccionesConReembolso: (params) => listar(QUERY_TRANSACCIONES_CON_REEMBOLSO, params),
   }
 }

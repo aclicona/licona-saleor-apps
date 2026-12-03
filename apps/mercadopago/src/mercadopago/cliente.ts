@@ -98,12 +98,24 @@ const esquemaPago = z
     transaction_amount: z.number().nullish(),
     transaction_amount_refunded: z.number().nullish(),
     currency_id: z.string().nullish(),
+    // Parte 5 (B-2822): el medio decide si el reembolso se pide por API (`lib/medio-reembolsable.ts`).
+    payment_type_id: z.string().nullish(),
+    payment_method_id: z.string().nullish(),
   })
   .passthrough()
 
 const esquemaReembolso = z
-  .object({ id: z.number().int(), status: z.string().nullish(), amount: z.number().nullish(), payment_id: z.number().nullish() })
+  .object({
+    id: z.number().int(),
+    status: z.string().nullish(),
+    amount: z.number().nullish(),
+    payment_id: z.number().nullish(),
+    date_created: z.string().nullish(),
+  })
   .passthrough()
+
+/** `GET /v1/payments/{id}/refunds`: [NV] la referencia muestra un objeto en su ejemplo; se exige un array. */
+const esquemaListaReembolsos = z.array(esquemaReembolso)
 
 const esquemaBusqueda = z
   .object({ results: z.array(z.unknown()), paging: z.object({ total: z.number().int().nonnegative() }).passthrough().optional() })
@@ -243,6 +255,17 @@ export class MercadoPagoClient {
     const cuerpo = params.importe === undefined ? {} : { amount: pesosCop(params.importe, params.moneda) }
     const json = await this.peticion(ruta, { method: 'POST', cuerpo, clave }, plazo)
     return this.validar(esquemaReembolso, json, 'reembolso')
+  }
+
+  /**
+   * Reembolsos de un pago (`GET /v1/payments/{id}/refunds`, REF`get-refunds/get.md`, consultado el 2026-12-03). La usa la
+   * conciliación de reembolsos pendientes (parte 5, B-2822). La forma de la respuesta es [NV]: el ejemplo oficial
+   * muestra un objeto, no un array. Se exige un array de reembolsos con `id`; cualquier otra cosa lanza
+   * `MercadoPagoRespuestaInvalida` (la conciliación lo deja para revisión humana, nunca lo lee como «sin reembolsos»).
+   */
+  async listarReembolsos(id: string | number, plazo?: AbortSignal): Promise<ReembolsoMercadoPago[]> {
+    const json = await this.peticion(`/v1/payments/${validarIdPago(id)}/refunds`, { method: 'GET' }, plazo)
+    return this.validar(esquemaListaReembolsos, json, 'listado de reembolsos')
   }
 
   /**

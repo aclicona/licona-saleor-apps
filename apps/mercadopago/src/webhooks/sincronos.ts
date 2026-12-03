@@ -1,6 +1,7 @@
 import type { ConfigPagos } from '../config.js'
 import { RUTAS_WEBHOOKS } from '../manifest.js'
-import { crearClienteSaleor, type FetchFn as FetchSaleor } from '../lib/saleor-client.js'
+import { conciliarMercadoPago, type LogConciliacion, type ResultadoConciliacion } from '../lib/conciliacion.js'
+import { crearClienteSaleor, type ClienteSaleor, type FetchFn as FetchSaleor } from '../lib/saleor-client.js'
 import { MercadoPagoClient, type FetchFn } from '../mercadopago/cliente.js'
 import { crearManejadorNotificaciones } from './mercadopago-incoming.js'
 import type { Manejador } from './manejador-apagado.js'
@@ -34,8 +35,8 @@ export function manejadoresSincronos(config: ConfigPagos, opciones: OpcionesMane
     [RUTAS_WEBHOOKS.transactionInitialize]: crearManejadorTransactionInitialize(config, deps),
     [RUTAS_WEBHOOKS.transactionProcess]: crearManejadorTransactionProcess(config, deps),
     [RUTAS_WEBHOOKS.transactionCharge]: crearManejadorTransactionCharge(config),
-    [RUTAS_WEBHOOKS.transactionRefund]: crearManejadorTransactionRefund(config),
-    [RUTAS_WEBHOOKS.transactionCancel]: crearManejadorTransactionCancel(config),
+    [RUTAS_WEBHOOKS.transactionRefund]: crearManejadorTransactionRefund(config, deps),
+    [RUTAS_WEBHOOKS.transactionCancel]: crearManejadorTransactionCancel(config, deps),
   }
 }
 
@@ -62,10 +63,36 @@ export function manejadorNotificaciones(config: ConfigPagos, opciones: OpcionesM
   return crearManejadorNotificaciones(config, {
     mercadopago: deps.mercadopago,
     webhookSecret: config.mercadopago.webhookSecret,
-    saleor: () => {
-      const apiUrl = process.env.SALEOR_API_URL?.trim()
-      const token = process.env.SALEOR_APP_TOKEN?.trim()
-      return apiUrl && token ? crearClienteSaleor({ apiUrl, token, fetchFn: opciones.fetchSaleor }) : null
-    },
+    saleor: () => saleorDesdeEntorno(opciones),
   })
+}
+
+/** Cliente de Saleor desde `SALEOR_API_URL`/`SALEOR_APP_TOKEN` (como `appRegistrada` de wompi); `null` sin ellos. */
+function saleorDesdeEntorno(opciones: OpcionesManejadores): ClienteSaleor | null {
+  const apiUrl = process.env.SALEOR_API_URL?.trim()
+  const token = process.env.SALEOR_APP_TOKEN?.trim()
+  return apiUrl && token ? crearClienteSaleor({ apiUrl, token, fetchFn: opciones.fetchSaleor }) : null
+}
+
+export interface ConciliacionMercadoPago {
+  /** ¿Hay a quién reportar? (token de la App en el entorno). */
+  registrada: () => boolean
+  /** Una corrida (`lib/conciliacion.ts`); `null` si la App no está registrada en Saleor. Nunca lanza. */
+  conciliar: (log: LogConciliacion) => Promise<ResultadoConciliacion | null>
+}
+
+/**
+ * Conciliación periódica (parte 5, B-2822): mismo cliente e interruptor que los handlers. `undefined` con la App
+ * apagada: entonces `index.ts` no arma ningún temporizador y nada habla con Mercado Pago.
+ */
+export function conciliacionMercadoPago(config: ConfigPagos, opciones: OpcionesManejadores = {}): ConciliacionMercadoPago | undefined {
+  const deps = dependenciasPago(config, opciones)
+  if (!config.activa || !deps) return undefined
+  return {
+    registrada: () => saleorDesdeEntorno(opciones) !== null,
+    conciliar: async (log) => {
+      const saleor = saleorDesdeEntorno(opciones)
+      return saleor ? conciliarMercadoPago({ mercadopago: deps.mercadopago, saleor, ahora: deps.ahora, log }) : null
+    },
+  }
 }

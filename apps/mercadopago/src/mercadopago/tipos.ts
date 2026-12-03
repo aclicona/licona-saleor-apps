@@ -6,9 +6,16 @@
  */
 import type { MercadoPagoClient } from './cliente.js'
 
-export type { PagoMercadoPago, PreferenciaMercadoPago } from './cliente.js'
+export type { PagoMercadoPago, PreferenciaMercadoPago, ReembolsoMercadoPago } from './cliente.js'
 
 export type ClienteMercadoPago = Pick<
   MercadoPagoClient,
-  'crearPreferencia' | 'obtenerPreferencia' | 'buscarPagosPorReferencia' | 'obtenerPago'
+  | 'crearPreferencia'
+  | 'obtenerPreferencia'
+  | 'buscarPagosPorReferencia'
+  | 'obtenerPago'
+  // Parte 5 (B-2822): reembolso, anulación y conciliación de reembolsos pendientes.
+  | 'reembolsar'
+  | 'cancelar'
+  | 'listarReembolsos'
 >

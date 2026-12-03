@@ -1,0 +1,10 @@
+{
+  "evento": "TRANSACTION_REFUND_REQUESTED",
+  "caso": "fallo_no_aprobado",
+  "respuesta": {
+    "result": "REFUND_FAILURE",
+    "amount": 120000,
+    "pspReference": "2000003",
+    "message": "Mercado Pago no aprobó el reembolso"
+  }
+}

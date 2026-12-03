@@ -2,7 +2,8 @@ import Fastify, { type FastifyRequest } from 'fastify'
 import { comprobarDerivaDesdeManifiesto } from '@licona/webhook-utils'
 import { ErrorDeConfiguracion, cargarConfig, type ConfigPagos } from './config.js'
 import { construirManifiesto } from './manifest.js'
-import { manejadorNotificaciones, manejadoresSincronos } from './webhooks/sincronos.js'
+import { conciliacionMercadoPago, manejadorNotificaciones, manejadoresSincronos } from './webhooks/sincronos.js'
+import { RETRASO_INICIAL_MS, intervaloDeConciliacion, programarConciliacionPeriodica } from './lib/conciliacion-periodica.js'
 import { RUTA_NOTIFICACIONES } from './webhooks/transaction-initialize.js'
 import { manejadorListo, manejadorRegistro, manejadorSalud, seguimientoDeriva } from './lib/registro.js'
 import { avisoNivelLogInvalido, opcionesServidor } from './lib/logging.js'
@@ -64,9 +65,35 @@ for (const [ruta, manejador] of Object.entries(manejadoresSincronos(config))) ap
 // Apagada o sin token de Saleor responde 503 (Mercado Pago reintenta).
 app.post(RUTA_NOTIFICACIONES, manejadorNotificaciones(config))
 
+// Conciliación periódica (parte 5, B-2822): solo con la App encendida. Cierra preferencias vencidas sin pago,
+// recupera pagos aprobados cuya notificación se perdió y resuelve reembolsos asíncronos. Cada
+// MERCADOPAGO_CONCILIACION_INTERVALO_MINUTOS (15 por defecto; 0 = apagada). Ver lib/conciliacion*.ts y docs/.
+const conciliacion = conciliacionMercadoPago(config)
+function arrancarConciliacion(): void {
+  if (!conciliacion) return
+  const { minutos, aviso } = intervaloDeConciliacion()
+  if (aviso) app.log.warn(aviso)
+  if (minutos === 0) {
+    app.log.warn('Conciliación periódica de Mercado Pago APAGADA (MERCADOPAGO_CONCILIACION_INTERVALO_MINUTOS=0)')
+    return
+  }
+  const log = app.log.child({ webhook: 'conciliacion', disparador: 'timer' })
+  // El temporizador es `unref()`: no retiene el proceso al cerrar. (No se usa `addHook('onClose')`: Fastify no admite
+  // hooks nuevos una vez escuchando.)
+  programarConciliacionPeriodica({
+    conciliar: () => conciliacion.conciliar(log),
+    registrada: conciliacion.registrada,
+    intervaloMs: minutos * 60_000,
+    retrasoInicialMs: RETRASO_INICIAL_MS,
+    log,
+  })
+  app.log.info({ minutos }, 'Conciliación periódica de Mercado Pago ACTIVA')
+}
+
 const PORT = parseInt(process.env.PORT ?? '3004', 10)
 app.listen({ port: PORT, host: '0.0.0.0' }, (err) => {
   if (err) { app.log.error(err); process.exit(1) }
+  arrancarConciliacion()
 
   // B-406: si el manifiesto vivo ya no coincide con lo instalado, se grita en el log.
   void comprobarDerivaDesdeManifiesto({

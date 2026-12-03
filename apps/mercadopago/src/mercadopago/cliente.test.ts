@@ -426,3 +426,39 @@ describe('init_point solo de Mercado Pago (B-2820, L-1)', () => {
     await expect(cliente.obtenerPreferencia('p-1')).rejects.toThrow(MercadoPagoRespuestaInvalida)
   })
 })
+
+describe('parte 5 (B-2822): medio del pago y reembolsos de un pago', () => {
+  it('obtenerPago expone payment_type_id y payment_method_id', async () => {
+    const { cliente } = clienteCon(json({ ...PAGO, payment_type_id: 'ticket', payment_method_id: 'efecty' }))
+    await expect(cliente.obtenerPago('1234567890')).resolves.toMatchObject({ payment_type_id: 'ticket', payment_method_id: 'efecty' })
+  })
+
+  it('listarReembolsos: GET /v1/payments/{id}/refunds sin idempotencia; devuelve la lista validada', async () => {
+    const lista = [
+      { id: 11, payment_id: 1, amount: 5000, status: 'approved', date_created: '2026-12-03T07:00:00.000-05:00' },
+      { id: 12, payment_id: 1, amount: 3000, status: 'in_process', date_created: '2026-12-03T07:05:00.000-05:00' },
+    ]
+    const { cliente, fetchFn } = clienteCon(json(lista))
+    await expect(cliente.listarReembolsos('1')).resolves.toMatchObject([{ id: 11 }, { id: 12, status: 'in_process' }])
+    const { url, init, headers } = llamada(fetchFn)
+    expect(url).toBe(`${URL_API_MERCADOPAGO}/v1/payments/1/refunds`)
+    expect(init.method).toBe('GET')
+    expect(headers.get('x-idempotency-key')).toBeNull()
+  })
+
+  it('listarReembolsos con una respuesta que no es un array → MercadoPagoRespuestaInvalida ([NV]: la forma)', async () => {
+    const { cliente } = clienteCon(json({ id: 11, amount: 5000, status: 'approved' }))
+    await expect(cliente.listarReembolsos('1')).rejects.toThrow(MercadoPagoRespuestaInvalida)
+  })
+
+  it('listarReembolsos con una fila sin id → MercadoPagoRespuestaInvalida (no se descarta: podría ser el reembolso buscado)', async () => {
+    const { cliente } = clienteCon(json([{ amount: 5000, status: 'approved' }]))
+    await expect(cliente.listarReembolsos('1')).rejects.toThrow(MercadoPagoRespuestaInvalida)
+  })
+
+  it('listarReembolsos con id de pago inválido lanza sin red', async () => {
+    const { cliente, fetchFn } = clienteCon()
+    await expect(cliente.listarReembolsos('1/../2')).rejects.toThrow(TypeError)
+    expect(fetchFn).not.toHaveBeenCalled()
+  })
+})

@@ -7,7 +7,7 @@ export type { Manejador } from './manejador-firmado.js'
  * Handler «no disponible» (B-430 parte 1): firma verificada y respuesta FIJA, sin red.
  *
  * Desde la parte 3 lo usan: los 6 webhooks con la App apagada (`MERCADOPAGO_ACTIVA` distinto de `true`), y con la
- * App encendida los que aún no están implementados (gateway: parte 6; reembolso y anulación: parte 5). En ese
+ * App encendida los que aún no están implementados (gateway: parte 6; reembolso y anulación lo están desde la parte 5). En ese
  * segundo caso se avisa en el log para que nadie crea que encenderla ya los atiende.
  */
 export function crearManejadorApagado(

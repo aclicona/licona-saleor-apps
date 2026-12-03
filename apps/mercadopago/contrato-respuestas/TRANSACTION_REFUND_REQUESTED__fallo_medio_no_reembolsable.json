@@ -1,0 +1,9 @@
+{
+  "evento": "TRANSACTION_REFUND_REQUESTED",
+  "caso": "fallo_medio_no_reembolsable",
+  "respuesta": {
+    "result": "REFUND_FAILURE",
+    "amount": 120000,
+    "message": "Mercado Pago no reembolsa por API los pagos en PSE (transferencia bancaria). No se pidió nada a Mercado Pago ni se movió dinero. Devuelve el dinero al comprador por transferencia y regístralo en el pedido como devolución manual."
+  }
+}

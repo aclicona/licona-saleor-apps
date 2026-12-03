@@ -18,6 +18,12 @@ vi.mock('@licona/webhook-utils', async (importOriginal) => ({
   verifySaleorWebhook: vi.fn(),
 }))
 
+// La clave de idempotencia del reembolso (y la referencia sin id que la lleva) es un UUID por petición: fija aquí.
+vi.mock('node:crypto', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('node:crypto')>()),
+  randomUUID: () => '0b6f6f3c-6c2a-4a8e-9a3e-1f2e3d4c5b6a',
+}))
+
 import type { ConfigPagos } from '../config.js'
 import { referenciaParaMercadoPago } from '../lib/referencia.js'
 import { RUTAS_WEBHOOKS } from '../manifest.js'
@@ -50,6 +56,9 @@ const OTRA_VIVA = {
 }
 const PROCESO = { transaction: { id: TX_ID, pspReference: PREF.id }, action: { amount: 120_000, currency: 'COP' }, data: null }
 const ACCION = { transaction: { id: TX_ID, pspReference: '1234567890' }, action: { amount: 3000 } }
+const REEMBOLSO = { transaction: { id: TX_ID, pspReference: '1234567890' }, action: { amount: 120_000, currency: 'COP' } }
+const ANULACION = { transaction: { id: TX_ID, pspReference: PREF.id }, action: { amount: 120_000, currency: 'COP' } }
+const pagoAprobado = (payment_type_id = 'credit_card') => ({ ...pago(1234567890, 'approved'), transaction_amount_refunded: 0, payment_type_id })
 
 const json = (cuerpo: unknown, status = 200) => new Response(JSON.stringify(cuerpo), { status, headers: { 'Content-Type': 'application/json' } })
 const pago = (id: number, status: string, referencia = referenciaParaMercadoPago(TX_ID)) => ({
@@ -62,7 +71,7 @@ const pago = (id: number, status: string, referencia = referenciaParaMercadoPago
 const busqueda = (...results: unknown[]) => json({ results, paging: { total: results.length } })
 
 /** Respuesta de Mercado Pago por tipo de petición; lo no preparado falla como error de red. */
-type Red = Partial<Record<'crear' | 'buscar' | 'preferencia', () => Response>>
+type Red = Partial<Record<'crear' | 'buscar' | 'preferencia' | 'pago' | 'reembolsar' | 'cancelar', () => Response>>
 
 function fetchDoble(red: Red): FetchFn {
   return (url, init) => {
@@ -74,7 +83,13 @@ function fetchDoble(red: Red): FetchFn {
           ? red.buscar
           : u.startsWith(`${URL_API_MERCADOPAGO}/checkout/preferences/`)
             ? red.preferencia
-            : undefined
+            : init.method === 'POST' && /\/v1\/payments\/\d+\/refunds$/.test(u)
+              ? red.reembolsar
+              : init.method === 'PUT' && /\/v1\/payments\/\d+$/.test(u)
+                ? red.cancelar
+                : init.method === 'GET' && /\/v1\/payments\/\d+$/.test(u)
+                  ? red.pago
+                  : undefined
     return r ? Promise.resolve(r()) : Promise.reject(new TypeError('fetch failed'))
   }
 }
@@ -129,8 +144,59 @@ const CASOS: Caso[] = [
   { evento: 'TRANSACTION_PROCESS_SESSION', caso: 'fallo_no_disponible', ruta: RUTAS_WEBHOOKS.transactionProcess, body: PROCESO, config: APAGADA },
 
   { evento: 'TRANSACTION_CHARGE_REQUESTED', caso: 'fallo_sin_captura', ruta: RUTAS_WEBHOOKS.transactionCharge, body: ACCION },
-  { evento: 'TRANSACTION_REFUND_REQUESTED', caso: 'fallo_no_disponible', ruta: RUTAS_WEBHOOKS.transactionRefund, body: ACCION },
-  { evento: 'TRANSACTION_CANCELATION_REQUESTED', caso: 'fallo_no_disponible', ruta: RUTAS_WEBHOOKS.transactionCancel, body: ACCION },
+  { evento: 'TRANSACTION_REFUND_REQUESTED', caso: 'fallo_no_disponible', ruta: RUTAS_WEBHOOKS.transactionRefund, body: ACCION, config: APAGADA },
+  { evento: 'TRANSACTION_CANCELATION_REQUESTED', caso: 'fallo_no_disponible', ruta: RUTAS_WEBHOOKS.transactionCancel, body: ACCION, config: APAGADA },
+
+  // Parte 5 (B-2822): reembolso y anulación con la App encendida.
+  {
+    evento: 'TRANSACTION_REFUND_REQUESTED',
+    caso: 'exito',
+    ruta: RUTAS_WEBHOOKS.transactionRefund,
+    body: REEMBOLSO,
+    red: { pago: () => json(pagoAprobado()), reembolsar: () => json({ id: 2000001, status: 'approved' }, 201) },
+  },
+  {
+    evento: 'TRANSACTION_REFUND_REQUESTED',
+    caso: 'asincrono_en_proceso',
+    ruta: RUTAS_WEBHOOKS.transactionRefund,
+    body: REEMBOLSO,
+    red: { pago: () => json(pagoAprobado()), reembolsar: () => json({ id: 2000002, status: 'in_process' }, 201) },
+  },
+  {
+    evento: 'TRANSACTION_REFUND_REQUESTED',
+    caso: 'desconocido_sin_id',
+    ruta: RUTAS_WEBHOOKS.transactionRefund,
+    body: REEMBOLSO,
+    red: { pago: () => json(pagoAprobado()), reembolsar: () => json({}, 502) },
+  },
+  {
+    evento: 'TRANSACTION_REFUND_REQUESTED',
+    caso: 'fallo_medio_no_reembolsable',
+    ruta: RUTAS_WEBHOOKS.transactionRefund,
+    body: REEMBOLSO,
+    red: { pago: () => json(pagoAprobado('bank_transfer')) },
+  },
+  {
+    evento: 'TRANSACTION_REFUND_REQUESTED',
+    caso: 'fallo_no_aprobado',
+    ruta: RUTAS_WEBHOOKS.transactionRefund,
+    body: REEMBOLSO,
+    red: { pago: () => json(pagoAprobado()), reembolsar: () => json({ id: 2000003, status: 'rejected' }, 201) },
+  },
+  {
+    evento: 'TRANSACTION_CANCELATION_REQUESTED',
+    caso: 'exito',
+    ruta: RUTAS_WEBHOOKS.transactionCancel,
+    body: ANULACION,
+    red: { buscar: () => busqueda(pago(1234567890, 'pending')), cancelar: () => json(pago(1234567890, 'cancelled')) },
+  },
+  {
+    evento: 'TRANSACTION_CANCELATION_REQUESTED',
+    caso: 'fallo_ya_cobrado',
+    ruta: RUTAS_WEBHOOKS.transactionCancel,
+    body: ANULACION,
+    red: { buscar: () => busqueda(pago(1234567890, 'approved')) },
+  },
 ]
 
 async function respuestaDe({ ruta, body, config = ENCENDIDA, red = {} }: Caso): Promise<unknown> {

@@ -20,12 +20,11 @@ const ENCENDIDA: ConfigPagos = {
   mercadopago: { accessToken: 'APP_USR-token-de-prueba', webhookSecret: 'secreto', publicKey: 'APP_USR-publica', appUrl: 'https://mp.example.test', storefrontUrl: 'https://tienda.example.test' },
 }
 
-/** Webhooks que la parte 3 aún no atiende con la App encendida (gateway: parte 6; reembolso y anulación: parte 5). */
-const SIGUEN_APAGADOS_ENCENDIDA = new Set<string>([
-  RUTAS_WEBHOOKS.paymentGatewayInitialize,
-  RUTAS_WEBHOOKS.transactionRefund,
-  RUTAS_WEBHOOKS.transactionCancel,
-])
+/**
+ * Webhooks que aún no se atienden con la App encendida (gateway: parte 6). Reembolso y anulación responden por su
+ * cuenta desde la parte 5 (B-2822, `reembolso-anulacion.test.ts`).
+ */
+const SIGUEN_APAGADOS_ENCENDIDA = new Set<string>([RUTAS_WEBHOOKS.paymentGatewayInitialize])
 
 const FIRMA = 'cabecera..firma'
 const DATO_SENSIBLE = 'correo-del-comprador@ejemplo.co'
