@@ -1,0 +1,10 @@
+{
+  "number": "1001",
+  "moneda": "COP",
+  "lineas": [
+    { "sku": "CAM-NEG-M", "nombre": "Camiseta negra M", "cantidad": 2, "precioUnitario": { "bruto": 59500, "neto": 50000 } }
+  ],
+  "envio": { "bruto": 11900, "neto": 10000 },
+  "total": 130900,
+  "cliente": null
+}

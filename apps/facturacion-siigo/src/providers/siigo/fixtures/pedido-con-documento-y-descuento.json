@@ -1,0 +1,17 @@
+{
+  "number": "1002",
+  "moneda": "COP",
+  "lineas": [
+    {
+      "sku": "BOL-CUE-01",
+      "nombre": "Bolso de cuero",
+      "cantidad": 1,
+      "precioUnitario": { "bruto": 238000, "neto": 200000 },
+      "descuento": { "bruto": 23800, "neto": 20000 }
+    },
+    { "sku": "LIB-ARTE", "nombre": "Libro de arte (exento)", "cantidad": 3, "precioUnitario": { "bruto": 45000, "neto": 45000 } }
+  ],
+  "envio": { "bruto": 0, "neto": 0 },
+  "total": 349200,
+  "cliente": { "documento": " 1020304050 " }
+}

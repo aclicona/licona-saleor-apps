@@ -1,0 +1,15 @@
+{
+  "number": "1003",
+  "moneda": "COP",
+  "lineas": [
+    {
+      "sku": "TAZ-01",
+      "nombre": "Taza",
+      "cantidad": 3,
+      "precioUnitario": { "bruto": 19999.6, "neto": 16806.39 },
+      "descuento": { "bruto": 2999.94, "neto": 2520.96 }
+    }
+  ],
+  "envio": { "bruto": 8500.4, "neto": 7143.19 },
+  "total": 65500
+}

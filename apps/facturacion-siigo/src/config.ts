@@ -1,0 +1,150 @@
+import { z } from 'zod'
+
+/**
+ * Configuración de la App de facturación electrónica (Siigo) — B-440, parte 1.
+ *
+ * Regla de oro: **apagada por defecto**. La App solo se considera activa con el
+ * literal exacto `FACTURACION_ACTIVA=true`; cualquier otra cosa (`TRUE`, `1`,
+ * `si`, vacío, ausente) la deja apagada, y apagada arranca SIEMPRE, falte lo que
+ * falte. Emitir una factura electrónica es irreversible ante la DIAN: el error
+ * seguro es no emitir.
+ *
+ * Activa, en cambio, exige toda la configuración de Siigo: si falta o es inválida
+ * alguna variable, `cargarConfig` lanza `ErrorDeConfiguracion` y el arranque se
+ * aborta. El mensaje lista los NOMBRES de las variables, nunca sus valores (una
+ * de ellas es la `access_key` de Siigo).
+ *
+ * Nota (parte 1): aunque la config esté activa y completa, el handler del webhook
+ * todavía no emite nada — no existe cliente HTTP de Siigo (llega en la parte 3).
+ */
+
+/** Valor exacto que enciende la facturación. */
+export const VALOR_ACTIVA = 'true'
+
+export const SIIGO_API_URL_POR_DEFECTO = 'https://api.siigo.com'
+
+/** Credenciales de la API de Siigo. */
+const VARIABLES_CREDENCIALES = ['SIIGO_USERNAME', 'SIIGO_ACCESS_KEY', 'SIIGO_PARTNER_ID'] as const
+
+/**
+ * Ids del catálogo de la cuenta de Siigo (tipo de comprobante, vendedor, forma
+ * de pago, impuesto IVA). Son enteros que se consultan en la propia cuenta
+ * (`GET /v1/document-types?type=FV`, `/v1/users`, `/v1/payment-types`, `/v1/taxes`).
+ */
+const VARIABLES_IDS_CATALOGO = [
+  'SIIGO_DOCUMENTO_ID',
+  'SIIGO_VENDEDOR_ID',
+  'SIIGO_FORMA_PAGO_ID',
+  'SIIGO_IMPUESTO_IVA_ID',
+] as const
+
+/** Código del producto «envío» creado en el catálogo de Siigo. */
+const VARIABLES_CODIGOS = ['SIIGO_CODIGO_ENVIO'] as const
+
+/** Todas las variables obligatorias cuando la facturación está activa. */
+export const VARIABLES_REQUERIDAS = [
+  ...VARIABLES_CREDENCIALES,
+  ...VARIABLES_IDS_CATALOGO,
+  ...VARIABLES_CODIGOS,
+] as const
+
+export interface ConfigSiigo {
+  username: string
+  accessKey: string
+  partnerId: string
+  apiUrl: string
+  documentoId: number
+  vendedorId: number
+  formaPagoId: number
+  impuestoIvaId: number
+  codigoEnvio: string
+  /** Si la factura se envía a la DIAN al crearla. Solo con el literal `true`. */
+  enviarDian: boolean
+}
+
+export type ConfigFacturacion =
+  | { activa: false; aviso?: string }
+  | { activa: true; siigo: ConfigSiigo }
+
+/** Configuración inválida con la facturación activa. Solo nombres de variables. */
+export class ErrorDeConfiguracion extends Error {
+  constructor(public readonly variables: readonly string[]) {
+    super(
+      'FACTURACION_ACTIVA=true pero la configuración de Siigo está incompleta o es inválida. ' +
+        `Revisar: ${variables.join(', ')}`,
+    )
+    this.name = 'ErrorDeConfiguracion'
+  }
+}
+
+const texto = z.string().trim().min(1)
+const enteroPositivo = z.string().trim().regex(/^[1-9]\d*$/).transform(Number)
+const urlHttps = z
+  .string()
+  .trim()
+  .url()
+  .refine((u) => u.startsWith('https://'))
+  .transform((u) => u.replace(/\/+$/, ''))
+
+const esquemaSiigo = z.object({
+  SIIGO_USERNAME: texto,
+  SIIGO_ACCESS_KEY: texto,
+  SIIGO_PARTNER_ID: texto,
+  SIIGO_API_URL: urlHttps,
+  SIIGO_DOCUMENTO_ID: enteroPositivo,
+  SIIGO_VENDEDOR_ID: enteroPositivo,
+  SIIGO_FORMA_PAGO_ID: enteroPositivo,
+  SIIGO_IMPUESTO_IVA_ID: enteroPositivo,
+  SIIGO_CODIGO_ENVIO: texto,
+})
+
+/** Vacío o solo espacios cuenta como ausente. */
+function valor(env: NodeJS.ProcessEnv, nombre: string): string | undefined {
+  const v = env[nombre]
+  return v === undefined || v.trim() === '' ? undefined : v
+}
+
+/**
+ * Lee la configuración del entorno.
+ * @throws ErrorDeConfiguracion solo si `FACTURACION_ACTIVA=true` y falta o es inválida alguna variable.
+ */
+export function cargarConfig(env: NodeJS.ProcessEnv = process.env): ConfigFacturacion {
+  const interruptor = env.FACTURACION_ACTIVA
+  if (interruptor !== VALOR_ACTIVA) {
+    const raro = interruptor !== undefined && !['', 'false'].includes(interruptor.trim())
+    return raro
+      ? {
+          activa: false,
+          aviso: `FACTURACION_ACTIVA tiene un valor distinto de "true"/"false": la facturación queda APAGADA (solo el literal "true" la enciende)`,
+        }
+      : { activa: false }
+  }
+
+  const entrada = {
+    ...Object.fromEntries(VARIABLES_REQUERIDAS.map((n) => [n, valor(env, n)])),
+    SIIGO_API_URL: valor(env, 'SIIGO_API_URL') ?? SIIGO_API_URL_POR_DEFECTO,
+  }
+  const resultado = esquemaSiigo.safeParse(entrada)
+  if (!resultado.success) {
+    // `path[0]` es el NOMBRE de la variable; `issue.message` no se usa porque
+    // algunos mensajes de zod pueden citar el valor recibido.
+    const variables = [...new Set(resultado.error.issues.map((i) => String(i.path[0])))]
+    throw new ErrorDeConfiguracion(variables)
+  }
+  const d = resultado.data
+  return {
+    activa: true,
+    siigo: {
+      username: d.SIIGO_USERNAME,
+      accessKey: d.SIIGO_ACCESS_KEY,
+      partnerId: d.SIIGO_PARTNER_ID,
+      apiUrl: d.SIIGO_API_URL,
+      documentoId: d.SIIGO_DOCUMENTO_ID,
+      vendedorId: d.SIIGO_VENDEDOR_ID,
+      formaPagoId: d.SIIGO_FORMA_PAGO_ID,
+      impuestoIvaId: d.SIIGO_IMPUESTO_IVA_ID,
+      codigoEnvio: d.SIIGO_CODIGO_ENVIO,
+      enviarDian: env.SIIGO_ENVIAR_DIAN === VALOR_ACTIVA,
+    },
+  }
+}
