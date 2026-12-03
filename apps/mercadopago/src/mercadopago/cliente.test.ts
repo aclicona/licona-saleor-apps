@@ -379,3 +379,26 @@ describe('el access token nunca sale en errores', () => {
     expect(() => new MercadoPagoClient({ accessToken: '' })).toThrow(/access token/i)
   })
 })
+
+describe('MercadoPagoClient.obtenerPreferencia — GET /checkout/preferences/{id} (B-2820)', () => {
+  it('pide la preferencia con Bearer y sin idempotencia; devuelve id e init_point', async () => {
+    const { cliente, fetchFn } = clienteCon(json({ ...PREFERENCIA_OK, external_reference: 'ref-1' }))
+    const r = await cliente.obtenerPreferencia(PREFERENCIA_OK.id)
+    expect(r).toMatchObject(PREFERENCIA_OK)
+    const { url, init, headers } = llamada(fetchFn)
+    expect(url).toBe(`${URL_API_MERCADOPAGO}/checkout/preferences/${PREFERENCIA_OK.id}`)
+    expect(init.method).toBe('GET')
+    expect(headers.get('x-idempotency-key')).toBeNull()
+  })
+
+  it.each(['', '../v1/payments/1', 'a b', 'x'.repeat(200)])('id con forma imposible (%j) lanza sin llamar a la red', async (id) => {
+    const { cliente, fetchFn } = clienteCon()
+    await expect(cliente.obtenerPreferencia(id)).rejects.toThrow(TypeError)
+    expect(fetchFn).not.toHaveBeenCalled()
+  })
+
+  it('2xx sin init_point → MercadoPagoRespuestaInvalida', async () => {
+    const { cliente } = clienteCon(json({ id: PREFERENCIA_OK.id }))
+    await expect(cliente.obtenerPreferencia(PREFERENCIA_OK.id)).rejects.toThrow(MercadoPagoRespuestaInvalida)
+  })
+})

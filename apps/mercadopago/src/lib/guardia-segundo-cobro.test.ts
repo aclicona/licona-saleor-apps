@@ -1,0 +1,173 @@
+import { describe, expect, it, vi } from 'vitest'
+import { MercadoPagoHttpError, MercadoPagoRespuestaInvalida, MercadoPagoSinRespuesta } from '../mercadopago/error.js'
+import {
+  ESTADOS_QUE_BLOQUEAN,
+  MAX_CANDIDATAS,
+  MENSAJE_PAGO_EN_CURSO,
+  MENSAJE_SIN_COMPROBAR,
+  TTL_BLOQUEO_MS,
+  comprobarSegundoCobro,
+  type ParametrosGuardia,
+} from './guardia-segundo-cobro.js'
+import { referenciaParaMercadoPago } from './referencia.js'
+
+const AHORA = new Date('2026-12-03T12:00:00.000Z')
+const APP = 'QXBwOjE='
+const OTRA_APP = 'QXBwOjI='
+const idTx = (n: number) => Buffer.from(`TransactionItem:00000000-0000-4000-8000-${String(n).padStart(12, '0')}`).toString('base64')
+const CHECKOUT = Buffer.from('Checkout:abc').toString('base64')
+const MIA = idTx(1)
+
+const haceMin = (min: number) => new Date(AHORA.getTime() - min * 60_000).toISOString()
+const nuestra = { __typename: 'App', id: APP }
+
+interface TxOpc {
+  n: number
+  min?: number
+  psp?: string
+  autor?: { __typename: string; id?: string } | null
+  eventos?: Array<{ type: string; pspReference?: string; createdBy?: { __typename: string; id?: string } | null }>
+}
+const tx = ({ n, min = 5, psp = 'pref-1', autor = nuestra, eventos = [{ type: 'CHARGE_ACTION_REQUIRED', pspReference: 'pref-1' }] }: TxOpc) => ({
+  id: idTx(n),
+  pspReference: psp,
+  createdAt: haceMin(min),
+  createdBy: autor,
+  events: eventos.map((e) => ({ pspReference: '', createdBy: nuestra, ...e })),
+})
+
+const pago = (status: string) => ({ id: 99, status })
+
+function parametros(transacciones: unknown, buscar: ParametrosGuardia['mercadopago']['buscarPagosPorReferencia'], extra: Partial<ParametrosGuardia> = {}) {
+  const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+  const p: ParametrosGuardia = {
+    sourceObject: { __typename: 'Checkout', id: CHECKOUT, transactions: transacciones },
+    appId: APP,
+    transactionId: MIA,
+    mercadopago: { buscarPagosPorReferencia: buscar },
+    signal: new AbortController().signal,
+    restanteMs: () => 10_000,
+    log,
+    ahora: () => AHORA,
+    ...extra,
+  }
+  return { p, log }
+}
+
+describe('guardia de segundo cobro de Mercado Pago (B-2820)', () => {
+  it.each(ESTADOS_QUE_BLOQUEAN)('otra transacción viva del checkout con un pago %s → bloquea «pago en curso»', async (estado) => {
+    const buscar = vi.fn().mockResolvedValue([pago(estado)])
+    const { p } = parametros([tx({ n: 1 }), tx({ n: 2 })], buscar)
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: true, message: MENSAJE_PAGO_EN_CURSO })
+    // Consulta por la external_reference de la OTRA transacción, con la señal del plazo.
+    expect(buscar).toHaveBeenCalledTimes(1)
+    expect(buscar.mock.calls[0]![0]).toBe(referenciaParaMercadoPago(idTx(2)))
+    expect(buscar.mock.calls[0]![1]).toBeInstanceOf(AbortSignal)
+  })
+
+  it('los estados que bloquean son exactamente los de un pago aprobado o en curso', () => {
+    expect([...ESTADOS_QUE_BLOQUEAN].sort()).toEqual(['approved', 'authorized', 'in_mediation', 'in_process', 'pending'])
+  })
+
+  it.each([[[]], [[pago('rejected')]], [[pago('cancelled'), pago('rejected')]], [[pago('refunded')]], [[pago('charged_back')]]])(
+    'pagos sin dinero vivo (%j) → procede',
+    async (pagos) => {
+      const { p, log } = parametros([tx({ n: 2 })], vi.fn().mockResolvedValue(pagos))
+      await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: false })
+      expect(log.info).toHaveBeenCalled()
+    },
+  )
+
+  it.each([
+    ['sin respuesta', new MercadoPagoSinRespuesta('x', true)],
+    ['5xx', new MercadoPagoHttpError('x', 503)],
+    ['búsqueda de más de una página', new MercadoPagoRespuestaInvalida('x')],
+  ])('si MP no contesta sobre una candidata (%s) → bloquea «sin comprobar»', async (_t, err) => {
+    const { p, log } = parametros([tx({ n: 2 })], vi.fn().mockRejectedValue(err))
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: true, message: MENSAJE_SIN_COMPROBAR })
+    expect(log.error).toHaveBeenCalled()
+  })
+
+  it('un pago vivo manda sobre un fallo de consulta en otra candidata', async () => {
+    const buscar = vi.fn().mockImplementation((ref: string) =>
+      ref === referenciaParaMercadoPago(idTx(2)) ? Promise.resolve([pago('approved')]) : Promise.reject(new MercadoPagoSinRespuesta('x', false)),
+    )
+    const { p } = parametros([tx({ n: 2 }), tx({ n: 3 })], buscar)
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: true, message: MENSAJE_PAGO_EN_CURSO })
+  })
+
+  describe('qué transacciones son candidatas', () => {
+    const casos: Array<[string, ReturnType<typeof tx>]> = [
+      ['la propia', tx({ n: 1 })],
+      ['de otra App', tx({ n: 2, autor: { __typename: 'App', id: OTRA_APP } })],
+      ['de un usuario', tx({ n: 2, autor: { __typename: 'User' } })],
+      ['ya cobrada (CHARGE_SUCCESS)', tx({ n: 2, eventos: [{ type: 'CHARGE_SUCCESS', pspReference: '77' }] })],
+      ['fallada con psp', tx({ n: 2, psp: '', eventos: [{ type: 'CHARGE_FAILURE', pspReference: 'pref-9' }] })],
+      ['fallada por esta App sin rastro en MP', tx({ n: 2, psp: '', eventos: [{ type: 'CHARGE_FAILURE' }] })],
+      ['más vieja que el TTL', tx({ n: 2, min: TTL_BLOQUEO_MS / 60_000 + 1 })],
+    ]
+    it.each(casos)('no consulta a MP: %s', async (_t, t) => {
+      const buscar = vi.fn().mockResolvedValue([pago('approved')])
+      const { p } = parametros([t], buscar)
+      await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: false })
+      expect(buscar).not.toHaveBeenCalled()
+    })
+
+    it('sin autor conocido o sin appId se considera propia (se consulta)', async () => {
+      const buscar = vi.fn().mockResolvedValue([pago('pending')])
+      const { p } = parametros([tx({ n: 2, autor: null })], buscar, { appId: undefined })
+      await expect(comprobarSegundoCobro(p)).resolves.toMatchObject({ bloquear: true })
+    })
+
+    it(`consulta como mucho ${MAX_CANDIDATAS}, las más recientes`, async () => {
+      const buscar = vi.fn().mockResolvedValue([])
+      const transacciones = Array.from({ length: MAX_CANDIDATAS + 3 }, (_v, i) => tx({ n: i + 2, min: i + 1 }))
+      const { p } = parametros(transacciones, buscar)
+      await comprobarSegundoCobro(p)
+      expect(buscar).toHaveBeenCalledTimes(MAX_CANDIDATAS)
+      expect(buscar.mock.calls.map((c) => c[0])).toContain(referenciaParaMercadoPago(idTx(2)))
+      expect(buscar.mock.calls.map((c) => c[0])).not.toContain(referenciaParaMercadoPago(idTx(MAX_CANDIDATAS + 4)))
+    })
+
+    it('un id no canónico de una candidata no se puede consultar → sin comprobar', async () => {
+      const rara = { ...tx({ n: 2 }), id: 'no-es-un-id-global' }
+      const { p } = parametros([rara], vi.fn().mockResolvedValue([]))
+      await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: true, message: MENSAJE_SIN_COMPROBAR })
+    })
+  })
+
+  describe('fail-open sin datos del checkout (como wompi cuando Saleor no responde)', () => {
+    it.each([
+      ['sourceObject ausente', undefined],
+      ['no es un checkout (Order)', { __typename: 'Order', id: Buffer.from('Order:1').toString('base64'), transactions: [] }],
+      ['id que no es de Checkout', { id: 'abc', transactions: [] }],
+    ])('%s → procede sin consultar', async (_t, sourceObject) => {
+      const buscar = vi.fn()
+      const { p } = parametros([], buscar, { sourceObject })
+      await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: false })
+      expect(buscar).not.toHaveBeenCalled()
+    })
+
+    it('checkout sin la lista de transacciones (subscription antigua) → procede y lo avisa', async () => {
+      const buscar = vi.fn()
+      const { p, log } = parametros(undefined, buscar)
+      await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: false })
+      expect(log.warn).toHaveBeenCalled()
+      expect(buscar).not.toHaveBeenCalled()
+    })
+
+    it('una transacción mal formada en el payload se ignora sin lanzar', async () => {
+      const buscar = vi.fn().mockResolvedValue([pago('approved')])
+      const { p } = parametros([null, 42, { id: 5 }, tx({ n: 2 })], buscar)
+      await expect(comprobarSegundoCobro(p)).resolves.toMatchObject({ bloquear: true })
+      expect(buscar).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  it('nunca lanza aunque el cliente lance algo inesperado', async () => {
+    const { p } = parametros([tx({ n: 2 })], () => {
+      throw new Error('boom')
+    })
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: true, message: MENSAJE_SIN_COMPROBAR })
+  })
+})

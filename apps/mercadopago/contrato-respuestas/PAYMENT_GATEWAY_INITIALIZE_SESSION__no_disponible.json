@@ -1,0 +1,9 @@
+{
+  "evento": "PAYMENT_GATEWAY_INITIALIZE_SESSION",
+  "caso": "no_disponible",
+  "respuesta": {
+    "data": {
+      "disponible": false
+    }
+  }
+}

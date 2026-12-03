@@ -1,0 +1,177 @@
+/**
+ * Guardia de segundo cobro de Mercado Pago (B-430 parte 3, B-2820), calcada de `apps/wompi/src/lib/guardia-segundo-cobro.ts`
+ * (B-2616): antes de crear una preferencia se comprueba que el checkout no tenga otra transacción viva con un pago
+ * aprobado o en curso en Mercado Pago. Saleor solo sabe lo que se le ha reportado; quien decide es Mercado Pago.
+ *
+ * Diferencias con wompi:
+ * - Las transacciones del checkout NO se piden a Saleor por GraphQL: llegan en el propio payload de
+ *   TRANSACTION_INITIALIZE_SESSION (`sourceObject.transactions`, y el id de esta App en `recipient.id`; ver
+ *   `manifest.ts`). Sin cliente de Saleor, sin red fuera de Mercado Pago, y el dato es el del instante del evento.
+ * - Una candidata se consulta SIEMPRE por su `external_reference` (`buscarPagosPorReferencia`): en Mercado Pago el
+ *   pspReference de una transacción en curso es la preferencia, no un pago, y los pagos cuelgan de la referencia.
+ * - Bloquean los pagos `approved`, `authorized`, `pending`, `in_process` e `in_mediation` (dinero cobrado o en camino).
+ *   `rejected`, `cancelled`, `refunded` y `charged_back` no: no hay dinero vivo del comprador en esa transacción.
+ * - Sin ventana de carrera: una preferencia sin pagos no bloquea (decisión del encargo; ver riesgo en
+ *   `docs/mercadopago-estados.md`).
+ *
+ * Contrato: NUNCA lanza. Sin datos del checkout deja pasar (fail-open, como wompi cuando Saleor no responde); si
+ * Mercado Pago no contesta sobre una candidata, bloquea con «reintente».
+ */
+
+import { referenciaParaMercadoPago } from './referencia.js'
+import type { ClienteMercadoPago } from '../mercadopago/tipos.js'
+
+/** Mensajes fijos hacia Saleor: el texto de un error va solo al log. */
+export const MENSAJE_PAGO_EN_CURSO = 'Ya hay un pago en curso para este carrito'
+export const MENSAJE_SIN_COMPROBAR = 'No se pudo comprobar un pago anterior; reintente'
+
+/** Igual que la vigencia de la preferencia (`EXPIRACION_PREFERENCIA_MS`) y el TTL por defecto de wompi. */
+export const TTL_BLOQUEO_MS = 30 * 60_000
+/** Tope de consultas a Mercado Pago por inicio: caben en el plazo del webhook. */
+export const MAX_CANDIDATAS = 5
+/** Tope de toda la fase de consultas (en paralelo): deja plazo para crear la preferencia. */
+const TIMEOUT_FASE_MS = 4_000
+export const ESTADOS_QUE_BLOQUEAN: readonly string[] = ['approved', 'authorized', 'pending', 'in_process', 'in_mediation']
+const BLOQUEAN: ReadonlySet<string> = new Set(ESTADOS_QUE_BLOQUEAN)
+const PREFIJO_CHECKOUT = 'Checkout:'
+
+type Autor = { __typename?: unknown; id?: unknown } | null
+interface Evento {
+  type: unknown
+  pspReference: unknown
+  createdBy: Autor
+}
+interface Transaccion {
+  id: string
+  pspReference: string
+  createdAt: string
+  createdBy: Autor
+  events: Evento[]
+}
+
+function objeto(v: unknown): Record<string, unknown> | undefined {
+  return typeof v === 'object' && v !== null ? (v as Record<string, unknown>) : undefined
+}
+
+function autor(v: unknown): Autor {
+  const o = objeto(v)
+  return o ? { __typename: o.__typename, id: o.id } : null
+}
+
+/** Normaliza una transacción del payload; una mal formada se descarta (no puede ser candidata). */
+function transaccion(v: unknown): Transaccion | undefined {
+  const o = objeto(v)
+  if (!o || typeof o.id !== 'string' || typeof o.createdAt !== 'string' || Number.isNaN(Date.parse(o.createdAt))) return undefined
+  const eventos = Array.isArray(o.events) ? o.events : []
+  return {
+    id: o.id,
+    pspReference: typeof o.pspReference === 'string' ? o.pspReference : '',
+    createdAt: o.createdAt,
+    createdBy: autor(o.createdBy),
+    events: eventos.flatMap((e) => {
+      const oe = objeto(e)
+      return oe ? [{ type: oe.type, pspReference: oe.pspReference, createdBy: autor(oe.createdBy) }] : []
+    }),
+  }
+}
+
+/** ¿El autor es esta App? Sin `appId` conocido vale cualquier App. */
+function esNuestraApp(a: Autor, appId: string | undefined): boolean {
+  return Boolean(a?.id) && (appId === undefined || a?.id === appId)
+}
+
+/** Otra App o un usuario. Sin autor o sin `appId` no se puede afirmar: se considera propia. */
+function esAjena(t: Transaccion, appId: string | undefined): boolean {
+  return appId !== undefined && t.createdBy !== null && t.createdBy.id !== appId
+}
+
+function conIndicioDeCobro(t: Transaccion): boolean {
+  return Boolean(t.pspReference) || t.events.some((e) => Boolean(e.pspReference) || e.type === 'CHARGE_ACTION_REQUIRED')
+}
+
+/** Cobrada, o fallada con prueba (mismo criterio que wompi). */
+function tieneResultadoFinal(t: Transaccion, appId: string | undefined): boolean {
+  return t.events.some(
+    (e) =>
+      e.type === 'CHARGE_SUCCESS' ||
+      (e.type === 'CHARGE_FAILURE' && (Boolean(e.pspReference) || (esNuestraApp(e.createdBy, appId) && !conIndicioDeCobro(t)))),
+  )
+}
+
+function seleccionarCandidatas(transacciones: readonly Transaccion[], miId: string, appId: string | undefined, ahora: Date) {
+  return transacciones
+    .filter((t) => t.id !== miId && !esAjena(t, appId) && !tieneResultadoFinal(t, appId))
+    .filter((t) => ahora.getTime() - Date.parse(t.createdAt) < TTL_BLOQUEO_MS)
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+    .slice(0, MAX_CANDIDATAS)
+}
+
+type Consulta = { tipo: 'mercadopago'; estados: string[] } | { tipo: 'fallo' }
+
+type Registrar = (campos: object, mensaje: string) => void
+
+export interface ParametrosGuardia {
+  /** `sourceObject` del payload: un Checkout con `transactions`. */
+  sourceObject: unknown
+  /** `recipient.id` del payload: el id de esta App en Saleor. */
+  appId: unknown
+  transactionId: string
+  mercadopago: Pick<ClienteMercadoPago, 'buscarPagosPorReferencia'>
+  /** Plazo global del webhook. */
+  signal: AbortSignal
+  restanteMs: () => number
+  log: { info: Registrar; warn: Registrar; error: Registrar }
+  ahora?: () => Date
+}
+
+export type ResultadoGuardia = { bloquear: false } | { bloquear: true; message: string }
+
+async function consultar(candidata: Transaccion, p: ParametrosGuardia, signal: AbortSignal): Promise<Consulta> {
+  try {
+    const pagos = await p.mercadopago.buscarPagosPorReferencia(referenciaParaMercadoPago(candidata.id), signal)
+    return { tipo: 'mercadopago', estados: pagos.map((x) => x.status) }
+  } catch (err) {
+    p.log.error(
+      { err, transaccionPrevia: candidata.id, restanteMs: p.restanteMs() },
+      'Guardia de segundo cobro: Mercado Pago no respondió sobre una transacción previa',
+    )
+    return { tipo: 'fallo' }
+  }
+}
+
+/** Las transacciones del checkout del payload, o `undefined` si no hay checkout (no aplica) o no vino la lista. */
+function transaccionesDelCheckout(sourceObject: unknown, log: ParametrosGuardia['log']): Transaccion[] | undefined {
+  const o = objeto(sourceObject)
+  if (!o || typeof o.id !== 'string' || (o.__typename !== undefined && o.__typename !== 'Checkout')) return undefined
+  if (!Buffer.from(o.id, 'base64').toString('utf8').startsWith(PREFIJO_CHECKOUT)) return undefined
+  if (!Array.isArray(o.transactions)) {
+    log.warn({}, 'Guardia de segundo cobro: el payload no trae las transacciones del checkout (¿subscription antigua?); se continúa sin comprobar')
+    return undefined
+  }
+  return o.transactions.flatMap((t) => transaccion(t) ?? [])
+}
+
+export async function comprobarSegundoCobro(p: ParametrosGuardia): Promise<ResultadoGuardia> {
+  const transacciones = transaccionesDelCheckout(p.sourceObject, p.log)
+  if (!transacciones) return { bloquear: false }
+
+  const appId = typeof p.appId === 'string' && p.appId !== '' ? p.appId : undefined
+  const candidatas = seleccionarCandidatas(transacciones, p.transactionId, appId, (p.ahora ?? (() => new Date()))())
+  if (candidatas.length === 0) return { bloquear: false }
+
+  const signal = AbortSignal.any([p.signal, AbortSignal.timeout(TIMEOUT_FASE_MS)])
+  const consultadas = await Promise.all(candidatas.map(async (c) => ({ candidata: c, consulta: await consultar(c, p, signal) })))
+  const viva = consultadas.some(({ consulta }) => consulta.tipo === 'mercadopago' && consulta.estados.some((e) => BLOQUEAN.has(e)))
+  const decision = viva ? 'en_curso' : consultadas.some(({ consulta }) => consulta.tipo === 'fallo') ? 'sin_comprobar' : 'proceder'
+  const campos = {
+    decision,
+    candidatas: consultadas.map(({ candidata, consulta }) => ({ id: candidata.id, ...consulta })),
+    restanteMs: p.restanteMs(),
+  }
+  if (decision === 'proceder') {
+    p.log.info(campos, 'Guardia de segundo cobro: sin otro pago vivo')
+    return { bloquear: false }
+  }
+  p.log.warn(campos, 'Guardia de segundo cobro: no se crea otra preferencia')
+  return { bloquear: true, message: decision === 'en_curso' ? MENSAJE_PAGO_EN_CURSO : MENSAJE_SIN_COMPROBAR }
+}

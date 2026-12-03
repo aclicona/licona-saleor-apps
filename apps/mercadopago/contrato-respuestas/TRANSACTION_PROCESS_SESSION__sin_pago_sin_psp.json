@@ -1,0 +1,10 @@
+{
+  "evento": "TRANSACTION_PROCESS_SESSION",
+  "caso": "sin_pago_sin_psp",
+  "respuesta": {
+    "result": "CHARGE_ACTION_REQUIRED",
+    "amount": 120000,
+    "actions": [],
+    "message": "Aún no hay un pago aprobado en Mercado Pago"
+  }
+}

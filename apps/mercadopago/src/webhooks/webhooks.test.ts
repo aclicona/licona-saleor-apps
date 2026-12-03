@@ -20,6 +20,13 @@ const ENCENDIDA: ConfigPagos = {
   mercadopago: { accessToken: 'APP_USR-token-de-prueba', webhookSecret: 'secreto', publicKey: 'APP_USR-publica' },
 }
 
+/** Webhooks que la parte 3 aún no atiende con la App encendida (gateway: parte 6; reembolso y anulación: parte 5). */
+const SIGUEN_APAGADOS_ENCENDIDA = new Set<string>([
+  RUTAS_WEBHOOKS.paymentGatewayInitialize,
+  RUTAS_WEBHOOKS.transactionRefund,
+  RUTAS_WEBHOOKS.transactionCancel,
+])
+
 const FIRMA = 'cabecera..firma'
 const DATO_SENSIBLE = 'correo-del-comprador@ejemplo.co'
 const CUERPO = {
@@ -30,7 +37,7 @@ const CUERPO = {
 }
 const RAW = JSON.stringify(CUERPO)
 
-/** Ruta → respuesta esperada con firma válida (apagada o encendida da igual en la parte 1). */
+/** Ruta → respuesta esperada con firma válida y la App apagada (y encendida en `SIGUEN_APAGADOS_ENCENDIDA`). */
 const ESPERADO: Record<string, unknown> = {
   [RUTAS_WEBHOOKS.paymentGatewayInitialize]: { data: { disponible: false } },
   [RUTAS_WEBHOOKS.transactionInitialize]: { result: 'CHARGE_FAILURE', amount: 120000, message: MENSAJE_NO_DISPONIBLE },
@@ -103,7 +110,8 @@ describe.each(Object.entries(ESPERADO))('%s', (ruta, esperado) => {
     expect(log.info).toHaveBeenCalledWith({ estado: 'apagada', interruptor: false }, expect.stringMatching(/^Mercado Pago apagado/))
   })
 
-  it('firma válida e interruptor encendido → la MISMA respuesta fija, y lo avisa', async () => {
+  // Con el interruptor encendido, initialize/process/charge ya responden por su cuenta (parte 3, `pago-mercadopago.test.ts`).
+  it.skipIf(!SIGUEN_APAGADOS_ENCENDIDA.has(ruta))('firma válida e interruptor encendido → la MISMA respuesta fija, y lo avisa', async () => {
     verificar.mockResolvedValue(undefined)
     const { promesa, estado, log } = llamar(ENCENDIDA, ruta)
     await promesa

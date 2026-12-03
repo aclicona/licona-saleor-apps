@@ -1,0 +1,13 @@
+{
+  "evento": "TRANSACTION_INITIALIZE_SESSION",
+  "caso": "accion_requerida",
+  "respuesta": {
+    "result": "CHARGE_ACTION_REQUIRED",
+    "amount": 120000,
+    "pspReference": "202809963-920c288b-4ebb-40be-966f-700250fa5370",
+    "actions": [],
+    "data": {
+      "url": "https://www.mercadopago.com.co/checkout/v1/redirect?pref_id=202809963-920c288b-4ebb-40be-966f-700250fa5370"
+    }
+  }
+}

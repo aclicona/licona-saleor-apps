@@ -37,11 +37,28 @@ describe('manifiesto de mercadopago', () => {
     expect(rutas).toEqual(Object.values(RUTAS_WEBHOOKS).map((r) => `${URL_APP}${r}`))
   })
 
-  it('las subscriptions son literalmente las de wompi (contrato ya probado contra el fork)', () => {
-    // Se lee el FUENTE de wompi (no se importa: quedaría fuera del rootDir de esta App).
-    const fuenteWompi = readFileSync(new URL('../../wompi/src/manifest.ts', import.meta.url), 'utf8')
-    const queriesWompi = [...fuenteWompi.matchAll(/query: `([^`]*)`/g)].map((x) => x[1])
+  // Se lee el FUENTE de wompi (no se importa: quedaría fuera del rootDir de esta App).
+  const fuenteWompi = readFileSync(new URL('../../wompi/src/manifest.ts', import.meta.url), 'utf8')
+  const queriesWompi = [...fuenteWompi.matchAll(/query: `([^`]*)`/g)].map((x) => x[1]!)
+  const INICIO = EVENTOS.indexOf('TRANSACTION_INITIALIZE_SESSION')
+
+  it('las subscriptions son literalmente las de wompi salvo la de inicio (contrato ya probado contra el fork)', () => {
     expect(queriesWompi).toHaveLength(6)
-    expect(m.webhooks.map((w) => w.query)).toEqual(queriesWompi)
+    const sinInicio = (qs: string[]) => qs.filter((_q, i) => i !== INICIO)
+    expect(sinInicio(m.webhooks.map((w) => w.query))).toEqual(sinInicio(queriesWompi))
+  })
+
+  it('la de inicio es la de wompi más lo que lee la guardia de segundo cobro (B-2820)', () => {
+    const plana = (q: string) => q.replace(/\s+/g, ' ')
+    const inicio = plana(m.webhooks[INICIO]!.query)
+    expect(inicio).toContain('recipient { id }')
+    expect(inicio).toContain(
+      'transactions { id pspReference createdAt createdBy { __typename ... on App { id } } events { type pspReference createdBy { __typename ... on App { id } } } }',
+    )
+    // Todo lo que pide wompi sigue ahí: quitar lo añadido devuelve la query de wompi.
+    const sinGuardia = inicio
+      .replace(' recipient { id }', '')
+      .replace(/ transactions \{ id pspReference createdAt createdBy \{ [^}]*\} \} events \{ type pspReference createdBy \{ [^}]*\} \} \} \}/, '')
+    expect(sinGuardia).toBe(plana(queriesWompi[INICIO]!))
   })
 })

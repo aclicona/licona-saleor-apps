@@ -1,8 +1,8 @@
 /**
  * Estado de un pago de Mercado Pago → evento de transacción de Saleor (B-430 parte 2, B-2819).
  *
- * Función pura. La consumen las partes 3-5 (process, notificaciones, conciliación); en la parte 2 ningún handler
- * la usa. Fuentes y fecha de consulta de cada estado en `docs/mercadopago-estados.md`.
+ * Función pura. La consumen las partes 3-5 (process, notificaciones, conciliación). Fuentes y fecha de consulta de
+ * cada estado en `docs/mercadopago-estados.md`.
  *
  * Solo produce tipos de evento que ya usa `apps/wompi` (`CHARGE_SUCCESS`, `CHARGE_FAILURE`,
  * `CHARGE_ACTION_REQUIRED`, `REFUND_SUCCESS`). Lo que no tiene traducción segura no se inventa:

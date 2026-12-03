@@ -1,0 +1,14 @@
+{
+  "evento": "TRANSACTION_PROCESS_SESSION",
+  "caso": "rechazado_reintento",
+  "respuesta": {
+    "result": "CHARGE_ACTION_REQUIRED",
+    "amount": 120000,
+    "pspReference": "202809963-920c288b-4ebb-40be-966f-700250fa5370",
+    "actions": [],
+    "message": "El pago fue rechazado; puede reintentar con otro medio",
+    "data": {
+      "url": "https://www.mercadopago.com.co/checkout/v1/redirect?pref_id=202809963-920c288b-4ebb-40be-966f-700250fa5370"
+    }
+  }
+}

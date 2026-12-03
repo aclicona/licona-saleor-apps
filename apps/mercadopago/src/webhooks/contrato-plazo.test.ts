@@ -1,7 +1,7 @@
 // Contrato transversal (B-1080), versión de mercadopago: «todo webhook síncrono responde dentro del plazo
 // global» y abre `crearPlazo()` al llegar. Gemelo reducido de apps/wompi/src/webhooks/contrato-plazo.test.ts:
-// en la parte 1 de B-430 ningún handler llama a Mercado Pago, así que solo queda el tramo de la firma
-// (JWKS en su peor caso y firmas lentas, B-1105). La parte 3 añadirá los escenarios de red colgada.
+// el tramo de la firma (JWKS en su peor caso y firmas lentas, B-1105) y, desde la parte 3 (B-2820), Mercado
+// Pago colgado: un `fetch` doble que solo termina cuando le abortan la señal.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { readFileSync } from 'node:fs'
 import type { FastifyReply, FastifyRequest } from 'fastify'
@@ -18,14 +18,29 @@ import { manejadoresSincronos } from './sincronos.js'
 const SALEOR_ESPERA_MS = 18_000
 const FIRMAS_MS = [5_000, 12_000, 14_900]
 
-const manejadores = manejadoresSincronos({ activa: true, mercadopago: { accessToken: 'a', webhookSecret: 'b', publicKey: 'c' } })
+/** Mercado Pago colgado: la petición solo termina cuando se aborta su señal (timeout propio o plazo global). */
+const fetchColgado = (_url: string, init: RequestInit) =>
+  new Promise<Response>((_res, rej) => init.signal?.addEventListener('abort', () => rej(new Error('abortada'))))
+
+const manejadores = manejadoresSincronos(
+  { activa: true, mercadopago: { accessToken: 'a', webhookSecret: 'b', publicKey: 'c' } },
+  { fetchFn: fetchColgado },
+)
 const sincronos = webhooksSincronos(construirManifiesto('https://app.test').webhooks)
 
-async function respuestaAlMs(ruta: string, firmaMs: number): Promise<number> {
+const TX_ID = Buffer.from('TransactionItem:5f0c2a1e-8b7d-4c3a-9e21-0a1b2c3d4e5f').toString('base64')
+/** Cuerpo con el que initialize y process sí llegan a llamar a Mercado Pago. */
+const CUERPO_COMPLETO = {
+  transaction: { id: TX_ID, pspReference: 'pref-1' },
+  sourceObject: { id: Buffer.from('Checkout:1').toString('base64'), transactions: [] },
+  action: { amount: 3000, currency: 'COP' },
+}
+
+async function respuestaAlMs(ruta: string, firmaMs: number, body: unknown = { action: { amount: 3000 } }): Promise<number> {
   vi.mocked(verifySaleorWebhook).mockImplementation(() => new Promise<void>((res) => setTimeout(res, firmaMs)) as never)
   const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), child: vi.fn() }
   log.child.mockReturnValue(log)
-  const req = { rawBody: '{}', body: { action: { amount: 3000 } }, headers: {}, log } as unknown as FastifyRequest
+  const req = { rawBody: '{}', body, headers: {}, log } as unknown as FastifyRequest
   const t0 = Date.now()
   let alMs = Infinity
   const reply = {
@@ -44,9 +59,13 @@ async function respuestaAlMs(ruta: string, firmaMs: number): Promise<number> {
 beforeEach(() => {
   vi.useFakeTimers()
   vi.clearAllMocks()
+  // URLs https: sin ellas el cliente rechaza la preferencia antes de la red y el escenario colgado no se ejercería.
+  vi.stubEnv('APP_URL', 'https://mp.example.test')
+  vi.stubEnv('STOREFRONT_URL', 'https://tienda.example.test')
 })
 afterEach(() => {
   vi.useRealTimers()
+  vi.unstubAllEnvs()
 })
 
 describe('contrato «los webhooks síncronos responden dentro del plazo» (B-1080, mercadopago)', () => {
@@ -64,10 +83,27 @@ describe('contrato «los webhooks síncronos responden dentro del plazo» (B-108
   })
 
   it('el esqueleto común abre crearPlazo() en su primera línea y lo limpia en un finally', () => {
-    const fuente = readFileSync(new URL('./manejador-apagado.ts', import.meta.url), 'utf8')
-    expect(fuente).toMatch(/return async function manejadorApagado\(req, reply\) \{\s*const plazo = crearPlazo\(\)/)
+    const fuente = readFileSync(new URL('./manejador-firmado.ts', import.meta.url), 'utf8')
+    expect(fuente).toMatch(/return async function manejadorFirmado\(req, reply\) \{\s*const plazo = crearPlazo\(\)/)
     expect(fuente).toMatch(/finally \{\s*plazo\.limpiar\(\)/)
   })
+
+  it('todo handler síncrono se construye sobre el esqueleto común', () => {
+    for (const archivo of ['manejador-apagado.ts', 'transaction-initialize.ts', 'transaction-process.ts', 'transaction-charge.ts']) {
+      expect(readFileSync(new URL(`./${archivo}`, import.meta.url), 'utf8')).toMatch(/crearManejadorFirmado\(/)
+    }
+  })
+
+  for (const ruta of ['/api/webhooks/transaction-initialize-session', '/api/webhooks/transaction-process-session']) {
+    for (const firmaMs of [0, 5_000]) {
+      it(`${ruta} [firma ${firmaMs} ms, Mercado Pago colgado] -> responde dentro del plazo`, async () => {
+        const alMs = await respuestaAlMs(ruta, firmaMs, CUERPO_COMPLETO)
+        expect(alMs).toBeLessThanOrEqual(PLAZO_WEBHOOK_SINCRONO_MS)
+        // Prueba de que de verdad esperó a la red colgada (no respondió antes de llamar a Mercado Pago).
+        expect(alMs).toBeGreaterThan(firmaMs + 1_000)
+      })
+    }
+  }
 
   for (const { ruta } of sincronos) {
     for (const firmaMs of FIRMAS_MS) {

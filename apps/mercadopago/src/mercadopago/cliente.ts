@@ -51,7 +51,7 @@ export interface MercadoPagoConfig {
 }
 
 export interface ParamsPreferencia {
-  /** Liga la preferencia y sus pagos a la transacción de Saleor (ver `referencia.ts` de wompi, parte 3). */
+  /** Liga la preferencia y sus pagos a la transacción de Saleor (`lib/referencia.ts`). */
   referenciaExterna: string
   titulo: string
   importe: unknown
@@ -130,6 +130,14 @@ function validarIdPago(id: unknown): string {
   return texto
 }
 
+/** Ids de preferencia observados: `<collector>-<uuid>`. Solo el alfabeto que no altera la ruta. */
+const ID_PREFERENCIA = /^[A-Za-z0-9_-]{1,128}$/
+
+function validarIdPreferencia(id: unknown): string {
+  if (typeof id !== 'string' || !ID_PREFERENCIA.test(id)) throw new TypeError('id de preferencia inválido')
+  return id
+}
+
 function validarClave(clave: unknown): string {
   if (typeof clave !== 'string' || clave.trim() === '') throw new TypeError('Falta la clave de idempotencia')
   return clave
@@ -171,6 +179,15 @@ export class MercadoPagoClient {
       expiration_date_to: formatearFechaMercadoPago(params.expiraEn),
     }
     const json = await this.peticion('/checkout/preferences', { method: 'POST', cuerpo, clave }, plazo)
+    return this.validar(esquemaPreferencia, json, 'preferencia')
+  }
+
+  /**
+   * Preferencia por id (`GET /checkout/preferences/{id}`, REF`get-preference/get.md`, consultado el 2026-12-03). La usa
+   * `transaction-process` para devolver el MISMO `init_point` cuando el comprador puede reintentar.
+   */
+  async obtenerPreferencia(id: string, plazo?: AbortSignal): Promise<PreferenciaMercadoPago> {
+    const json = await this.peticion(`/checkout/preferences/${validarIdPreferencia(id)}`, { method: 'GET' }, plazo)
     return this.validar(esquemaPreferencia, json, 'preferencia')
   }
 

@@ -22,6 +22,7 @@ cURL de todas las referencias de abajo).
 | Operación | Petición | Verificado | Fuente |
 |---|---|---|---|
 | Crear preferencia (Checkout Pro) | `POST /checkout/preferences` | Sí | REF`create-preference/post.md` |
+| Obtener preferencia (parte 3) | `GET /checkout/preferences/{id}` | Sí (consulta del 2026-12-03, parte 3) | REF`get-preference/get.md` |
 | Obtener pago | `GET /v1/payments/{id}` | Sí | REF`get-payment/get.md` |
 | Buscar pagos | `GET /v1/payments/search?external_reference=…&sort=date_created&criteria=desc` | Sí, sin `limit`/`offset` | REF`search-payments/get.md` |
 | Reembolsar | `POST /v1/payments/{id}/refunds` | Sí | REF`create-refund/post.md`; DOC`additional-settings/refunds-and-cancellations.md` |
@@ -147,12 +148,88 @@ La guía de IVA para Colombia (DOC`additional-settings/iva-colombia.md`) muestra
 que `taxes.value` sea entero. No se encontró regla oficial de enteros en COP ni montos mínimos o máximos.
 
 Pesos ENTEROS es una **decisión de la App** (`src/lib/money.ts`, parte 1), no un requisito de MP: el COP no usa
-decimales en la práctica y un importe con decimales se rechaza en vez de redondearse. Sigue pendiente la decisión
-de la parte 3 sobre el residuo de punto flotante de Saleor.
+decimales en la práctica y un importe con decimales se rechaza en vez de redondearse.
+
+**Ruido decimal de Saleor (decisión de la parte 3, B-2820).** Saleor guarda 3 decimales y puede entregar
+`120000.004`. `pesosCopDesdeSaleor` (la que usan los handlers con `action.amount`) redondea al peso **solo si el
+residuo es menor que medio centavo** (`TOLERANCIA_RUIDO_COP = 0.005`); con un residuo mayor (`120000.5`, `19.99`,
+`120000.01`) lanza y el inicio responde `CHARGE_FAILURE` sin tocar MP. Medio centavo y no uno: en IEEE-754
+`120000.01 - 120000` da `0.0099999…` y un umbral de un centavo dejaría pasar un centavo real. El cliente sigue usando
+`pesosCop` (estricta) justo antes de enviar. A Saleor se le devuelve siempre el `action.amount` recibido.
+
+## Inicio y proceso del pago (parte 3, B-2820)
+
+Código: `src/webhooks/transaction-initialize.ts`, `transaction-process.ts`, `transaction-charge.ts`,
+`src/lib/referencia.ts`, `src/lib/guardia-segundo-cobro.ts`. Todo detrás de `MERCADOPAGO_ACTIVA=true`: apagada, los
+seis webhooks responden lo de la parte 1 y ningún handler tiene cliente (solo `webhooks/sincronos.ts` lo construye).
+
+### `external_reference`
+
+El ID global de una transacción de Saleor mide 72 caracteres (`base64("TransactionItem:<uuid>")`, con `==`); la
+codificación de wompi (`base64url` del ID) da 96. Ninguna cabe en los 64 `[A-Za-z0-9_-]` de MP. Se envía
+`saleor-<uuid>` (43 caracteres): el sufijo del ID global con un prefijo propio que distingue nuestros pagos de los de
+otra integración en la misma cuenta. La ida solo acepta un ID canónico (re-codificarlo da el mismo texto), así que la
+inversa `transactionIdDesdeReferencia` reconstruye el ID byte a byte; nunca lanza.
+
+### `TRANSACTION_INITIALIZE_SESSION`
+
+1. Moneda distinta de COP, importe ≤ 0, decimales reales o ID no codificable → `CHARGE_FAILURE` sin tocar MP.
+2. Guardia de segundo cobro (abajo) → `CHARGE_FAILURE` «Ya hay un pago en curso…» o «…reintente».
+3. `POST /checkout/preferences` con `external_reference`, `notification_url` = `APP_URL` +
+   `/api/webhooks/mercadopago-incoming` (la ruta la registra la parte 4), `back_urls` = `STOREFRONT_URL` +
+   `/checkout/orden/<id de transacción>` (las tres; como el `redirectUrl` de wompi), `auto_return: approved`,
+   vigencia 30 min y `X-Idempotency-Key: preferencia-<referencia>` (determinista por transacción).
+4. Éxito → `CHARGE_ACTION_REQUIRED`, `pspReference` = id de la preferencia, `data.url` = `init_point`.
+5. Cualquier fallo al crear (4xx, 5xx, red, plazo, respuesta inválida, URL no https) → `CHARGE_FAILURE`. A
+   diferencia de wompi, crear una preferencia no mueve dinero y, si la respuesta no llegó, nadie tiene su
+   `init_point`: una preferencia huérfana no la puede pagar nadie.
+
+### Guardia de segundo cobro
+
+Calcada de wompi (B-2616) con dos cambios: las transacciones del checkout llegan en el payload (la subscription de
+inicio pide `recipient { id }` y `sourceObject.transactions`, los mismos campos que la query de wompi; validada contra
+el esquema del fork), y cada candidata se consulta por su `external_reference`. Candidatas: otras transacciones del
+checkout creadas por esta App, sin resultado final y con menos de 30 min (máx. 5, consultas en paralelo con tope de
+4 s). Bloquean los pagos `approved`, `authorized`, `pending`, `in_process` e `in_mediation`; si MP no contesta sobre
+alguna, bloquea con «reintente». Sin datos del checkout deja pasar (fail-open, como wompi).
+
+**Riesgo conocido:** una candidata con la preferencia aún vigente y **sin pagos** no bloquea, así que el comprador
+puede tener dos preferencias pagables a la vez (dos pestañas). Si paga ambas hay doble cobro; `transaction-process`
+lo detecta dentro de una misma transacción (varios `approved` → revisión humana en el log), pero no entre dos. La
+conciliación de la parte 5 debe mirarlo.
+
+### `TRANSACTION_PROCESS_SESSION`
+
+Busca los pagos por `external_reference` (más recientes primero). Nunca responde `CHARGE_FAILURE`.
+
+| Pagos encontrados | Respuesta |
+|---|---|
+| `approved` con el importe (pesos) y COP | `CHARGE_SUCCESS`, `pspReference` = id del pago, `actions: [REFUND]` |
+| varios `approved` | el más reciente + `revisionHumana` en el log (posible doble cobro) |
+| `approved` con otro importe o moneda | no es éxito: sigue como sin aprobado + `revisionHumana` |
+| `pending` / `in_process` / `authorized` | `CHARGE_ACTION_REQUIRED` «pendiente», `data.url` |
+| `rejected` (y nada mejor) | `CHARGE_ACTION_REQUIRED` «puede reintentar», `data.url` = el MISMO `init_point` |
+| ninguno, o solo `cancelled` | `CHARGE_ACTION_REQUIRED` «aún no hay pago», `data.url` |
+| `in_mediation` / `charged_back` / `refunded` sin aprobado | `CHARGE_ACTION_REQUIRED` + `revisionHumana` |
+| búsqueda fallida (red, 5xx, plazo) | `CHARGE_ACTION_REQUIRED` «desconocido», sin `data` |
+| búsqueda con más de una página | igual, con `revisionHumana` y el motivo en el log |
+
+`data.url` se relee con `GET /checkout/preferences/{pspReference}`; si falla o no hay `pspReference`, se responde
+sin `data`. `pspReference` se conserva (preferencia) mientras no haya pago aprobado.
+
+`TRANSACTION_CHARGE_REQUESTED`: `CHARGE_FAILURE` fijo («Mercado Pago cobra al pagar…»): Checkout Pro no tiene
+autorización separada que capturar.
+
+Las respuestas representativas están congeladas en `contrato-respuestas/` y pasan el validador
+`scripts/contrato-respuestas/validar.py` del repo raíz de ecommerce.
 
 ## Lo que sigue sin verificar
 
-- `[NV]` Idempotencia de `X-Idempotency-Key` en preferencias y cancelación: no documentada ahí.
+- `[NV]` Idempotencia de `X-Idempotency-Key` en preferencias y cancelación: no documentada ahí. Si MP la ignora al
+  crear preferencias, un reintento crea una segunda preferencia con la misma `external_reference`: sus pagos
+  aparecen igual en la búsqueda de `transaction-process`.
+- `[NV]` Que MP acepte `external_reference` con la forma `saleor-<uuid>` y las `back_urls` con `=` en la ruta (el ID
+  global de Saleor): cumple la regla documentada, pero nunca se ha enviado a la API real.
 - `[NV]` Pesos enteros obligatorios en COP: no hay regla oficial (ver arriba).
 - `[NV]` Comportamiento real de todo lo anterior contra la API: esta parte no hace ninguna llamada real. Lo confirmará la
   cuenta de pruebas de Mercado Pago (B-2824, Andrés).

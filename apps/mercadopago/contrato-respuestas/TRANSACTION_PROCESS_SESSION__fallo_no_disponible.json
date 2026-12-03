@@ -1,0 +1,9 @@
+{
+  "evento": "TRANSACTION_PROCESS_SESSION",
+  "caso": "fallo_no_disponible",
+  "respuesta": {
+    "result": "CHARGE_FAILURE",
+    "amount": 120000,
+    "message": "Mercado Pago no está disponible"
+  }
+}

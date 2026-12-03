@@ -6,8 +6,10 @@
  *
  * Los 6 webhooks síncronos de una pasarela (ver «Payment App Pattern» en CLAUDE.md) con las
  * subscriptions copiadas LITERALMENTE de `apps/wompi/src/manifest.ts`: el mismo contrato de payload
- * que ya funciona contra el fork. Si la parte 3 necesita más campos, se amplían aquí (y Saleor exige
- * reinstalar la App: congela la query al instalar, B-406).
+ * que ya funciona contra el fork. Única ampliación (parte 3, B-2820): TRANSACTION_INITIALIZE_SESSION pide
+ * además `recipient { id }` y las transacciones del checkout, que la guardia de segundo cobro lee del
+ * payload en vez de consultarlas a Saleor (los mismos campos que la query `TransaccionesDeCheckout` de
+ * wompi). Saleor congela la query al instalar (B-406): un cambio aquí exige reinstalar la App.
  */
 
 /** Rutas de los webhooks síncronos; `index.ts` registra un handler en cada una. */
@@ -25,7 +27,7 @@ export function construirManifiesto(APP_URL: string) {
     id: 'app.licona.mercadopago',
     version: '0.1.0',
     name: 'Mercado Pago',
-    about: 'Pasarela de pagos Mercado Pago (Checkout Pro). Apagada: aún no cobra.',
+    about: 'Pasarela de pagos Mercado Pago (Checkout Pro). Apagada por defecto (MERCADOPAGO_ACTIVA).',
     // Mismos permisos que wompi: HANDLE_PAYMENTS para los webhooks de transacción y
     // HANDLE_CHECKOUTS para PAYMENT_GATEWAY_INITIALIZE_SESSION sobre el checkout.
     permissions: ['HANDLE_PAYMENTS', 'HANDLE_CHECKOUTS'],
@@ -58,10 +60,22 @@ export function construirManifiesto(APP_URL: string) {
   event {
     ... on TransactionInitializeSession {
       transaction { id pspReference }
+      recipient { id }
       sourceObject {
         ... on Checkout {
           id
           email
+          transactions {
+            id
+            pspReference
+            createdAt
+            createdBy { __typename ... on App { id } }
+            events {
+              type
+              pspReference
+              createdBy { __typename ... on App { id } }
+            }
+          }
         }
       }
       data

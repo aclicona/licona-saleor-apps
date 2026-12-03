@@ -1,0 +1,9 @@
+{
+  "evento": "TRANSACTION_CHARGE_REQUESTED",
+  "caso": "fallo_sin_captura",
+  "respuesta": {
+    "result": "CHARGE_FAILURE",
+    "amount": 3000,
+    "message": "Mercado Pago cobra al pagar: no hay autorización que capturar"
+  }
+}

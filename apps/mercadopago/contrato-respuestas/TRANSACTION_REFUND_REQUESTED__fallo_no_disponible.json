@@ -1,0 +1,9 @@
+{
+  "evento": "TRANSACTION_REFUND_REQUESTED",
+  "caso": "fallo_no_disponible",
+  "respuesta": {
+    "result": "REFUND_FAILURE",
+    "amount": 3000,
+    "message": "Mercado Pago no está disponible"
+  }
+}

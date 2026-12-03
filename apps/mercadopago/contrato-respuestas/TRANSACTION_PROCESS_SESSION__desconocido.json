@@ -1,0 +1,11 @@
+{
+  "evento": "TRANSACTION_PROCESS_SESSION",
+  "caso": "desconocido",
+  "respuesta": {
+    "result": "CHARGE_ACTION_REQUIRED",
+    "amount": 120000,
+    "pspReference": "202809963-920c288b-4ebb-40be-966f-700250fa5370",
+    "actions": [],
+    "message": "Estado del pago en Mercado Pago desconocido; se reintentará"
+  }
+}

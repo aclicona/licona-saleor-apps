@@ -14,8 +14,10 @@ import { z } from 'zod'
  * arranque se aborta. El mensaje lista los NOMBRES de las variables, nunca sus
  * valores (una de ellas es el access token de Mercado Pago).
  *
- * Nota (parte 1): aunque la config esté activa y completa, los handlers todavía
- * no cobran nada — no existe cliente HTTP de Mercado Pago (llega en la parte 3).
+ * Con la App activa (parte 3, B-2820) TRANSACTION_INITIALIZE/PROCESS_SESSION ya crean y consultan
+ * preferencias de Checkout Pro; reembolso, anulación y la pasarela en el checkout siguen respondiendo
+ * «no disponible» hasta las partes 5 y 6. `APP_URL` y `STOREFRONT_URL` deben ser https (Mercado Pago
+ * descarta las URLs http): si no lo son, el inicio responde CHARGE_FAILURE sin crear nada.
  */
 
 /** Valor exacto que enciende la App. */
