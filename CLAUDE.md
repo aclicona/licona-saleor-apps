@@ -17,6 +17,7 @@ Monorepo pnpm de Saleor Apps para el e-commerce colombiano. Cada app es un micro
 |---|---|---|
 | `apps/wompi` | 3001 | Pasarela de pago Wompi (PSE, Nequi, tarjeta, efectivo) |
 | `apps/envios` | 3002 | Métodos de envío (Servientrega, Coordinadora, TCC) |
+| `apps/facturacion-siigo` | 3003 | Factura electrónica DIAN en Siigo al pagarse un pedido (`ORDER_FULLY_PAID`). **Apagada**: `FACTURACION_ACTIVA` solo se enciende con el literal `true`, y hasta la parte 3 de B-440 no emite nada aunque lo esté |
 
 ---
 

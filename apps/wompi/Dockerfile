@@ -19,6 +19,7 @@ COPY pnpm-lock.yaml pnpm-workspace.yaml package.json ./
 # llegó a `main`.
 COPY packages ./packages
 COPY apps/envios/package.json ./apps/envios/package.json
+COPY apps/facturacion-siigo/package.json ./apps/facturacion-siigo/package.json
 COPY apps/wompi ./apps/wompi
 RUN pnpm install --frozen-lockfile
 # El paquete compartido se construye ANTES que la App: su package.json apunta a
@@ -44,6 +45,7 @@ RUN corepack enable
 COPY pnpm-lock.yaml pnpm-workspace.yaml package.json ./
 COPY packages ./packages
 COPY apps/envios/package.json ./apps/envios/package.json
+COPY apps/facturacion-siigo/package.json ./apps/facturacion-siigo/package.json
 COPY apps/wompi/package.json ./apps/wompi/package.json
 RUN pnpm install --frozen-lockfile --prod
 COPY --from=builder /app/apps/wompi/dist ./apps/wompi/dist
