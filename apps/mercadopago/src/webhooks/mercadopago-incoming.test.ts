@@ -148,6 +148,7 @@ describe('tipo y firma', () => {
   ])('%s → 401 sin consultar a Mercado Pago', async (_caso, headers) => {
     const r = await notificar({ ...aprobadoCompleto, headers })
     expect(r.status).toBe(401)
+    expect(r.log.error).toHaveBeenCalledWith(expect.objectContaining({ revisionHumana: true }), expect.any(String))
     expect(r.fetchMp).not.toHaveBeenCalled()
     expect(r.mutaciones).toEqual([])
   })
@@ -187,6 +188,27 @@ describe('pago aprobado', () => {
     expect(r.log.error).not.toHaveBeenCalled()
     expect(r.log.fatal).not.toHaveBeenCalled()
     expect(r.log.info).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('alreadyProcessed'))
+  })
+
+  it('segundo pago aprobado en la misma transacción → se reporta igual + revisión humana (fatal)', async () => {
+    const ev = eventos()
+    ev.data.transaction.events.push({ type: 'CHARGE_SUCCESS', pspReference: '555', amount: { amount: 120000, currency: 'COP' } })
+    const r = await notificar({ ...aprobadoCompleto, saleorEventos: () => Promise.resolve(json(ev)) })
+    expect(r.status).toBe(200)
+    expect(r.mutaciones).toHaveLength(1)
+    expect(r.mutaciones[0]!.variables.pspReference).toBe(PAGO_ID)
+    expect(r.log.fatal).toHaveBeenCalledWith(
+      expect.objectContaining({ revisionHumana: true, otrosPagos: ['555'] }),
+      expect.stringContaining('Segundo pago aprobado en la misma transacción'),
+    )
+  })
+
+  it('el mismo pago ya registrado como CHARGE_SUCCESS no se trata como segundo pago', async () => {
+    const ev = eventos()
+    ev.data.transaction.events.push({ type: 'CHARGE_SUCCESS', pspReference: PAGO_ID, amount: { amount: 120000, currency: 'COP' } })
+    const r = await notificar({ ...aprobadoCompleto, saleorEventos: () => Promise.resolve(json(ev)) })
+    expect(r.mutaciones).toHaveLength(1)
+    expect(r.log.fatal).not.toHaveBeenCalled()
   })
 
   it('INCORRECT_DETAILS de Saleor → 200 + revisión humana (fatal)', async () => {
@@ -259,6 +281,25 @@ describe('fallos transitorios → 5xx para que Mercado Pago reintente', () => {
     const r = await notificar({ ...aprobadoCompleto, mp })
     expect(r.status).toBe(500)
     expect(r.fetchSaleor).not.toHaveBeenCalled()
+  })
+
+  it('data.id firmado pero no numérico → 200 + revisión humana, sin red', async () => {
+    const id = 'abc'
+    const r = await notificar({
+      ...aprobadoCompleto,
+      query: { 'data.id': id, type: 'payment' },
+      headers: { 'x-signature': firmar(id), 'x-request-id': REQUEST_ID },
+    })
+    expect(r.status).toBe(200)
+    expect(r.fetchMp).not.toHaveBeenCalled()
+    expect(r.log.error).toHaveBeenCalledWith(expect.objectContaining({ revisionHumana: true }), expect.any(String))
+  })
+
+  it('un error HTTP de MP se loguea por clase y status, nunca con su cuerpo', async () => {
+    const r = await notificar({ ...aprobadoCompleto, mp: () => Promise.resolve(json({ payer: { email: 'comprador@example.com' } }, 500)) })
+    expect(r.status).toBe(500)
+    expect(r.log.warn).toHaveBeenCalledWith({ tipo: 'MercadoPagoHttpError', status: 500 }, expect.any(String))
+    expect(JSON.stringify(r.log.warn.mock.calls)).not.toContain('comprador@example.com')
   })
 
   it('MP 404 de un pago notificado → 200 + revisión humana (ningún reintento converge)', async () => {

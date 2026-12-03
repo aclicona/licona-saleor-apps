@@ -10,7 +10,7 @@ import {
   type ClienteSaleor,
   type EventoSaleor,
 } from '../lib/saleor-client.js'
-import { MercadoPagoHttpError, esRechazoDefinitivo } from '../mercadopago/error.js'
+import { MercadoPagoHttpError, MercadoPagoSinRespuesta, esRechazoDefinitivo } from '../mercadopago/error.js'
 import { resultadoParaEstado } from '../mercadopago/estados.js'
 import { CABECERA_FIRMA, CABECERA_REQUEST_ID, verificarFirmaMercadoPago } from '../mercadopago/firma.js'
 import type { ClienteMercadoPago, PagoMercadoPago } from '../mercadopago/tipos.js'
@@ -34,9 +34,10 @@ import type { Manejador } from './manejador-firmado.js'
  * | `MERCADOPAGO_ACTIVA` apagada | 503, sin red ni firma: si llegara una notificación de un pago real, MP la reintenta hasta que se encienda |
  * | Sin `SALEOR_API_URL`/`SALEOR_APP_TOKEN` (arranque degradado) | 503 |
  * | `type` distinto de `payment` (`merchant_order`, …) | 200 sin efecto (ni firma ni red: no hace nada) |
- * | Firma inválida | 401, sin consultar a Mercado Pago |
+ * | Firma inválida | 401 + revisión humana, sin consultar a Mercado Pago |
  * | MP sin respuesta, 5xx, 408/429, cuerpo raro o nuestras credenciales rechazadas (401/403) | 500 (MP reintenta) |
- * | MP rechaza la consulta (otro 4xx, p. ej. 404) | 200 + revisión humana: ningún reintento converge |
+ * | MP rechaza la consulta (otro 4xx, p. ej. 404) o el `data.id` firmado no es numérico | 200 + revisión humana: ningún reintento converge |
+ * | `approved` de una transacción que ya tiene otro `CHARGE_SUCCESS` (otro pago) | se reporta + revisión humana (posible doble cobro) |
  * | Pago no `approved` | 200 sin reportar (ver «Estados» abajo) |
  * | `approved` con referencia ajena, moneda no COP o importe distinto del pedido | 200 + revisión humana, sin reportar |
  * | Saleor sin respuesta / token rechazado | 500 (MP reintenta) |
@@ -98,6 +99,18 @@ function cabecera(req: FastifyRequest, nombre: string): string | undefined {
 
 const ok = (reply: FastifyReply) => reply.status(200).send({ ok: true })
 
+/**
+ * Lo que se loguea de un error: clase y, si los hay, status y si se abortó. Nunca el objeto entero (B-2821, revisión
+ * de seguridad): `MercadoPagoHttpError.cuerpo` es la respuesta de MP sin validar y podría traer datos del pagador.
+ * El mensaje solo viaja en `SaleorNoAtendio`, cuyos textos son fijos.
+ */
+function resumenError(err: unknown): Record<string, unknown> {
+  if (err instanceof MercadoPagoHttpError) return { tipo: err.name, status: err.status }
+  if (err instanceof MercadoPagoSinRespuesta) return { tipo: err.name, abortada: err.abortada }
+  if (err instanceof SaleorNoAtendio) return { tipo: err.name, motivo: err.message }
+  return { tipo: err instanceof Error ? err.name : typeof err }
+}
+
 /** Importe que Saleor pidió cobrar: el de los `CHARGE_REQUEST` de la transacción. Ambiguo o ausente → `undefined`. */
 function importePedido(eventos: EventoSaleor[]): EventoSaleor | undefined {
   const solicitudes = eventos.filter((e) => e.type === 'CHARGE_REQUEST')
@@ -123,6 +136,14 @@ function falloAlConsultarPago(reply: FastifyReply, log: Log, err: unknown) {
     )
     return reply.status(500).send({ error: 'No se pudo consultar el pago' })
   }
+  // `validarIdPago` lanza `TypeError` antes de hacer red si el `data.id` firmado no es numérico: tampoco converge.
+  if (err instanceof TypeError) {
+    log.error(
+      { ...resumenError(err), revisionHumana: true },
+      'Notificación firmada con un data.id que no es un id de pago válido: no se consulta ni se reporta. Revisión humana',
+    )
+    return ok(reply)
+  }
   if (esRechazoDefinitivo(err)) {
     log.error(
       { status: err.status, revisionHumana: true },
@@ -130,18 +151,18 @@ function falloAlConsultarPago(reply: FastifyReply, log: Log, err: unknown) {
     )
     return ok(reply)
   }
-  log.warn({ err }, 'No se pudo consultar el pago en Mercado Pago: se responde 500 para que reintente; no se reporta a Saleor')
+  log.warn(resumenError(err), 'No se pudo consultar el pago en Mercado Pago: se responde 500 para que reintente; no se reporta a Saleor')
   return reply.status(500).send({ error: 'No se pudo consultar el pago' })
 }
 
 function falloDeSaleor(reply: FastifyReply, log: Log, err: unknown) {
   if (err instanceof SaleorNoAtendio && err.autenticacion) {
     log.error(
-      { err, revisionHumana: true },
+      { ...resumenError(err), revisionHumana: true },
       'Saleor rechazó la autenticación de la App: rotar SALEOR_APP_TOKEN; el siguiente reintento de Mercado Pago entrará solo',
     )
   } else {
-    log.warn({ err }, 'Saleor no atendió (transitorio): se responde 500 para que Mercado Pago reintente')
+    log.warn(resumenError(err), 'Saleor no atendió (transitorio): se responde 500 para que Mercado Pago reintente')
   }
   return reply.status(500).send({ error: 'No se pudo reportar el pago a Saleor' })
 }
@@ -187,6 +208,16 @@ async function reportarAprobado(
       'Pago APROBADO cuyo importe no coincide con lo que Saleor pidió cobrar (o no hay un único importe pedido): no se reporta como cobro',
     )
     return ok(reply)
+  }
+
+  // Segundo pago aprobado de la misma transacción (el comprador pagó dos veces la preferencia): se reporta igual —el
+  // dinero queda visible en Saleor y se puede reembolsar desde allí— pero una persona tiene que mirarlo.
+  const otrosCobros = eventos.filter((e) => e.type === 'CHARGE_SUCCESS' && e.pspReference !== null && e.pspReference !== pspReference)
+  if (otrosCobros.length > 0) {
+    tlog.fatal(
+      { importe: importeMp, otrosPagos: otrosCobros.map((e) => e.pspReference), revisionHumana: true },
+      'Segundo pago aprobado en la misma transacción: se reporta (queda visible y reembolsable en Saleor). Posible doble cobro',
+    )
   }
 
   let resultado
@@ -265,7 +296,7 @@ export function crearManejadorNotificaciones(config: ConfigPagos, deps?: Depende
       secreto: deps.webhookSecret,
     })
     if (!firma.valido) {
-      log.warn({ motivo: firma.motivo }, 'Firma de Mercado Pago inválida: notificación rechazada sin consultar el pago')
+      log.error({ motivo: firma.motivo, revisionHumana: true }, 'Firma de Mercado Pago inválida: notificación rechazada sin consultar el pago')
       return reply.status(401).send({ error: 'Firma inválida' })
     }
 

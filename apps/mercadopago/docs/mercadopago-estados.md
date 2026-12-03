@@ -111,6 +111,11 @@ y guía de Checkout Pro DOC`payment-notifications.md`.
   repetida solo provoca otra consulta de `GET /v1/payments/{id}` (la verdad) y, a lo sumo, un `transactionEventReport`
   idempotente; acotarla sin saber cómo firma MP sus reintentos (`[NV]`) podría rechazar reintentos legítimos. La
   postura de rechazo sin `x-request-id` se mantiene hasta tener evidencia de la cuenta de pruebas (B-2824).
+- **Segundo pago aprobado (parte 4, revisión de seguridad):** si la transacción de Saleor ya tiene un `CHARGE_SUCCESS` con
+  otro `pspReference` (otro pago de la misma preferencia), el nuevo pago aprobado **se reporta igual** —el dinero queda
+  visible en Saleor y es reembolsable desde allí— y se deja un `fatal` con `revisionHumana: true` (posible doble cobro),
+  sin datos del pagador. Firma inválida → `error` con `revisionHumana: true`; un `data.id` firmado no numérico → 200 +
+  revisión humana. Los errores se loguean por clase y status, nunca el objeto (el cuerpo de error de MP no se valida).
 
 ### Cuerpo de la notificación de pago
 
