@@ -294,7 +294,8 @@ En todos esos casos no se crea nada.
    Pago; no se movió dinero, reintente» (revisión de seguridad, M2: antes se reembolsaba sin comprobar a quién
    pertenecía el pago). Si responde: pago de otra referencia → `REFUND_FAILURE` + revisión humana; no `approved` →
    `REFUND_FAILURE`; medio sin reembolso por API → `REFUND_FAILURE` con el motivo (abajo); importe mayor que
-   `transaction_amount − transaction_amount_refunded` → `REFUND_FAILURE`. Nada de eso llama a crear.
+   `transaction_amount − transaction_amount_refunded` → repetición del POST (abajo). Salvo esa repetición, nada de eso
+   llama a crear.
 3. Si la consulta agotó el plazo global → `REFUND_FAILURE` «no hubo tiempo» (nada se creó; el operador reintenta).
 4. `POST /v1/payments/{id}/refunds` con `X-Idempotency-Key` = `reembolso-<idempotencyKey de Saleor>` (dos parciales
    del mismo importe son peticiones distintas y traen claves distintas). **Total** (cuerpo vacío) solo si la consulta confirmó que el
@@ -307,6 +308,28 @@ En todos esos casos no se crea nada.
 | otro estado (`in_process`, `authorized`, no documentado) | asíncrona: solo `pspReference` (queda `REFUND_REQUEST`) |
 | 4xx (salvo 408/429) | `REFUND_FAILURE` «Mercado Pago rechazó el reembolso» |
 | timeout, red, 5xx, 408/429, cuerpo sin la forma documentada | asíncrona con `<pago>:reembolso-sin-id:<clave>` |
+
+**Reintento de Saleor tras un reembolso ya creado (B-2846).** Si el reembolso se creó y quedó `approved` pero la
+respuesta a Saleor se perdió (5xx, corte), Saleor reintenta con la MISMA `idempotencyKey`, y la consulta previa ya ve
+el pago `refunded` o sin saldo. Responder ahí `REFUND_FAILURE` sin preguntar dejaba en Saleor un fallo final con el
+dinero devuelto. Ahora, en esos tres rechazos —pago `refunded`; psp de preferencia cuyo **único** pago de la referencia
+está `refunded` (con varios, `REFUND_FAILURE` sin POST); importe mayor que el saldo— y **siempre después** de comprobar
+que el pago es de esta transacción (un pago ajeno sigue en `REFUND_FAILURE` sin POST), se repite el
+`POST /v1/payments/{id}/refunds` con la misma `X-Idempotency-Key` y el importe de Saleor, y decide Mercado Pago:
+
+| Respuesta de MP a la repetición | A Saleor |
+|---|---|
+| devuelve el reembolso (repetición idempotente) | como el camino normal: `approved` → `REFUND_SUCCESS` con su id, etc. |
+| devuelve un reembolso de **otro** importe | `REFUND_FAILURE` con el rechazo original + revisión humana (no se adopta) |
+| 4xx (salvo 408/429) | `REFUND_FAILURE` con el mensaje del rechazo original (fallo cierto) |
+| timeout, red, 5xx, 408/429 | asíncrona con `<pago>:reembolso-sin-id:<clave>` (la conciliación lo casa) |
+
+El cuerpo de la repetición es vacío (total) solo si lo pedido es el cobro entero y MP lo da por devuelto del todo;
+con un saldo parcial ya devuelto va siempre `amount`, porque un POST total devolvería el **resto** y Saleor anotaría el
+pedido entero. Una petición NUEVA (otra clave) que excede el saldo también llega a MP, que la rechaza: no se relaja
+ninguna protección, solo cambia quién da el «no». **`[NV]`** que MP devuelva el MISMO reembolso (cuerpo y código) al
+repetir un POST con la misma `X-Idempotency-Key`: la doc dice que la clave evita duplicados, no qué responde; si en
+vez de eso respondiera 4xx, el resultado es el de antes (fallo falso, sin dinero de más).
 
 El último caso es el B-1071/B-1077 de wompi: el reembolso pudo crearse, y `REFUND_FAILURE` es final en Saleor e
 invita a reembolsar dos veces. La referencia es única por petición (Saleor guarda un solo request por psp), lleva el
@@ -332,7 +355,18 @@ Busca los pagos por `external_reference` (el `pspReference` puede seguir siendo 
 contradicción de la doc), con `X-Idempotency-Key: cancelacion-<clave de Saleor>-<id>` (`[NV]` que MP la respete aquí).
 
 **Antes de anular se vence la preferencia (revisión de seguridad, M1):** `PUT /checkout/preferences/{psp}` con
-`expires: true` y `expiration_date_to` = ahora (`X-Idempotency-Key: vencer-<clave>`). Si el psp no tiene forma de
+`expires: true` y `expiration_date_to` = el `date_created` del pago más antiguo de la referencia (ya pasado; `ahora`
+si ningún pago lo trae) (`X-Idempotency-Key: vencer-<clave>`). Esa fecha es estable entre reintentos de Saleor, así
+que la misma clave lleva siempre el mismo cuerpo (B-2846; antes cambiaba con `ahora`).
+
+**Si la preferencia ya venció no se manda el PUT (B-2846).** MP puede rechazar con 4xx el PUT sobre una preferencia
+vencida y la anulación quedaba siempre en `CANCEL_FAILURE` (típico: un pago en efectivo pendiente días). El payload del
+evento solo trae `id` y `pspReference` (ampliar la subscription exige reinstalar, B-406), así que el vencimiento se
+acota con lo que la anulación ya tiene: la preferencia se crea antes que cualquier pago suyo, luego vence a más tardar
+en `date_created` del primer pago + 30 min (`EXPIRACION_PREFERENCIA_MS`). Si eso + 5 min de holgura de reloj
+(`HOLGURA_RELOJ_MS`) ya pasó, se salta el PUT (y no hace falta que el psp tenga forma de preferencia). Es condición
+suficiente, no exacta: si el primer pago llegó tarde, la preferencia puede llevar hasta 30 min vencida sin notarse y
+se manda el PUT como antes (si MP lo rechaza, `CANCEL_FAILURE`; un reintento posterior ya lo salta). Si el psp no tiene forma de
 preferencia (vacío o id numérico de pago) o MP falla → `CANCEL_FAILURE` sin anular nada. `[NV]`: los dos campos están
 documentados en REF`update-preference/put.md`, pero no que una preferencia vencida rechace un pago ya iniciado; por
 eso un cobro aprobado sobre una transacción con `CANCEL_SUCCESS` (notificación o conciliación) se reporta igual —queda
@@ -343,7 +377,8 @@ visible y reembolsable— con `log.fatal` de revisión humana, nunca en silencio
 | clave de Saleor ausente o inválida | `CANCEL_FAILURE` sin red |
 | alguno `approved` | `CANCEL_FAILURE` «use un reembolso», sin PUT |
 | ningún `pending`/`in_process` (incluido `authorized`) | `CANCEL_FAILURE` «no hay pago pendiente», sin PUT |
-| no se pudo vencer la preferencia | `CANCEL_FAILURE` «verifique y reintente», sin anular |
+| preferencia ya vencida (primer pago + 30 min + 5 min) | sin PUT de la preferencia; sigue la anulación |
+| no se pudo vencer la preferencia (aún vigente) | `CANCEL_FAILURE` «verifique y reintente», sin anular |
 | todos los anulables quedan `cancelled` | `CANCEL_SUCCESS`, `pspReference` = id del primero |
 | búsqueda o PUT fallan, o MP no lo deja `cancelled` | `CANCEL_FAILURE` «verifique y reintente» (+ revisión humana si fue parcial) |
 
@@ -388,7 +423,14 @@ wompi.
 | la búsqueda falla | nada (reintenta la próxima corrida); más de una página (`MercadoPagoBusquedaIncompleta`) → revisión humana |
 
 «Vencida» = primer `CHARGE_ACTION_REQUIRED` (cuando se creó la preferencia con vigencia de 30 min) + 30 min de margen
-(`MARGEN_CIERRE_MS`, cubre un pago en curso al vencer). Es el cierre que el ruling de Fable dejó a la conciliación:
+(`MARGEN_CIERRE_MS`, cubre un pago en curso al vencer).
+
+**Latencia de recuperación de un aprobado con la notificación perdida (B-2846, N3).** Como las preferencias vigentes
+no se consultan (M3), un pago `approved` cuya notificación se perdió aparece en Saleor (`CHARGE_SUCCESS`) en la primera
+corrida en que la transacción ya pasó inicio + 30 min de vigencia + 30 min de margen: entre ~60 y ~75 min después de
+crear la preferencia con el intervalo por defecto (15 min; con otro intervalo, 60 min + un intervalo). Más tarde solo
+si hay más de 20 candidatas vencidas por corrida (turnos) o MP/Saleor fallan en esa corrida. Mientras tanto el pedido
+sigue sin cobrar en Saleor aunque el dinero ya esté en Mercado Pago. Es el cierre que el ruling de Fable dejó a la conciliación:
 `rejected` no es final mientras la preferencia viva. El paso 1 también hace visible en Saleor un segundo pago aprobado
 de otra transacción del mismo checkout (el «riesgo conocido» de la guardia): queda como cobro reembolsable.
 

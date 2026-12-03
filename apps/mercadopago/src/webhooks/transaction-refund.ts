@@ -53,7 +53,17 @@ function resumenError(err: unknown): Record<string, unknown> {
 
 type Consulta = { tipo: 'pago'; pago: PagoMercadoPago } | { tipo: 'desconocido' }
 
-type Identificacion = { tipo: 'pago'; idPago: string; consulta: Consulta } | { tipo: 'fallo'; message: string }
+/**
+ * `mensajeNoAprobado`: el rechazo que corresponde si el pago identificado ya no está `approved`. Lo fija
+ * `identificarPago` cuando el único candidato es un pago `refunded` (B-2846): el rechazo original era «no hay un pago
+ * aprobado», no «el pago no está aprobado».
+ */
+type Identificacion =
+  | { tipo: 'pago'; idPago: string; consulta: Consulta; mensajeNoAprobado?: string }
+  | { tipo: 'fallo'; message: string }
+
+/** Estado del pago tras un reembolso total (REF`get-payment/get.md`): el único no aprobado en que se repite el POST. */
+const PAGO_REEMBOLSADO = 'refunded'
 
 /**
  * El pago a reembolsar. Si el `pspReference` de la transacción es un id de pago (lo dejó `transaction-process`), ese.
@@ -81,7 +91,14 @@ async function identificarPago(ctx: ContextoFirmado, deps: DependenciasReembolso
   }
   const aprobados = pagos.filter((p) => p.status === 'approved')
   if (aprobados.length === 0) {
-    log.warn({}, 'Reembolso sin un pago aprobado en Mercado Pago (no hubo cobro): no se pide nada')
+    // B-2846: un pago ya `refunded` puede ser el de ESTE reembolso (Saleor reintenta tras una respuesta perdida). Si es
+    // el único, se sigue con él y `reembolsarPago` repite el POST con la misma clave; MP decide.
+    const reembolsados = pagos.filter((p) => p.status === PAGO_REEMBOLSADO)
+    if (reembolsados.length === 1) {
+      const pago = reembolsados[0]!
+      return { tipo: 'pago', idPago: String(pago.id), consulta: { tipo: 'pago', pago }, mensajeNoAprobado: MENSAJE_REEMBOLSO_SIN_PAGO }
+    }
+    log.warn({ reembolsados: reembolsados.length }, 'Reembolso sin un pago aprobado en Mercado Pago (no hubo cobro): no se pide nada')
     return { tipo: 'fallo', message: MENSAJE_REEMBOLSO_SIN_PAGO }
   }
   if (aprobados.length > 1) {
@@ -115,7 +132,8 @@ async function consultarPago(deps: DependenciasReembolso, idPago: string, { log,
  * |---|---|
  * | importe con decimales reales o moneda ≠ COP | `REFUND_FAILURE` sin red |
  * | psp de preferencia: ningún pago aprobado, varios (revisión humana) o la búsqueda falla | `REFUND_FAILURE` sin crear nada |
- * | pago de otra referencia, no `approved`, medio sin reembolso por API (efectivo, PSE) o importe > saldo | `REFUND_FAILURE` sin pedir nada (B-2686) |
+ * | pago de otra referencia, no `approved` (salvo `refunded`) o medio sin reembolso por API (efectivo, PSE) | `REFUND_FAILURE` sin pedir nada (B-2686) |
+ * | pago de esta transacción ya `refunded` (o único pago de la referencia `refunded`), o importe > saldo | POST con la MISMA clave (posible reintento de Saleor, B-2846): MP decide; 4xx → `REFUND_FAILURE` con el rechazo original |
  * | reembolso `approved` | `REFUND_SUCCESS`, `pspReference` = id del reembolso |
  * | reembolso `rejected`/`cancelled` | `REFUND_FAILURE` con su `pspReference` |
  * | reembolso en otro estado (`in_process`, `authorized`, …) | asíncrona: solo `pspReference` (queda `REFUND_REQUEST`) |
@@ -132,9 +150,15 @@ async function consultarPago(deps: DependenciasReembolso, idPago: string, { log,
  * reintentos de entrega de Saleor traen la misma clave y no reembolsan dos veces; un reembolso pedido otra vez trae
  * otra (dos parciales del mismo importe son legítimos). Sin clave válida → `REFUND_FAILURE` sin red (revisión H1).
  * Si la consulta previa del pago falla → `REFUND_FAILURE` «no se pudo verificar» (revisión M2).
+ *
+ * B-2846: si el reembolso se creó pero la respuesta a Saleor se perdió (5xx), Saleor reintenta con la misma clave y la
+ * consulta previa ya ve el pago `refunded` o sin saldo. Responder ahí `REFUND_FAILURE` sin preguntar dejaría en Saleor
+ * un fallo final con el dinero devuelto; por eso, tras comprobar la pertenencia, se repite el POST (`pedirReembolso`
+ * en modo reintento). MP es quien decide: el importe es el de Saleor y un reembolso devuelto con otro importe no se
+ * adopta (revisión humana).
  */
 export async function reembolsarPago(ctx: ContextoFirmado, deps: DependenciasReembolso) {
-  const { cuerpo, log, plazo } = ctx
+  const { cuerpo, log } = ctx
   const transactionId = prop(prop(cuerpo, 'transaction'), 'id')
   const psp = prop(prop(cuerpo, 'transaction'), 'pspReference')
   const action = prop(cuerpo, 'action')
@@ -183,31 +207,75 @@ export async function reembolsarPago(ctx: ContextoFirmado, deps: DependenciasRee
     plog.error({ revisionHumana: true }, 'El pago del pspReference no es de esta transacción: no se reembolsa')
     return fallo(MENSAJE_PAGO_AJENO)
   }
+  const cobrado = pago.transaction_amount
+  const reembolsado = pago.transaction_amount_refunded ?? 0
+  const pedido = { ctx, deps, plog, idPago, claveSaleor, pesos, amount, fallo }
   if (pago.status !== 'approved') {
+    const mensaje = identificado.mensajeNoAprobado ?? MENSAJE_PAGO_NO_REEMBOLSABLE
+    if (pago.status === PAGO_REEMBOLSADO) return pedirReembolso(pedido, { total: esTotalYaReembolsado(pesos, cobrado, reembolsado), mensajeRechazo: mensaje, reintento: true })
     plog.warn({ estado: estadoParaLog(pago.status) }, 'Pago no aprobado en Mercado Pago: no se pide el reembolso')
-    return fallo(MENSAJE_PAGO_NO_REEMBOLSABLE)
+    return fallo(mensaje)
   }
   if (medio.veredicto === 'no_reembolsable') {
     plog.warn({ medio: medio.medio, amount }, 'Medio sin reembolso por API: no se pide a Mercado Pago')
     return fallo(mensajeMedioNoReembolsable(medio))
   }
-  const cobrado = pago.transaction_amount
-  const reembolsado = pago.transaction_amount_refunded ?? 0
   if (typeof cobrado !== 'number') {
     plog.warn({}, 'Pago sin importe cobrado legible: no se puede verificar el saldo; no se pide nada')
     return fallo(MENSAJE_PAGO_SIN_VERIFICAR)
   }
   if (pesos > cobrado - reembolsado) {
-    plog.warn({ amount, cobrado, reembolsado }, 'Reembolso mayor que el saldo reembolsable: no se pide')
-    return fallo(MENSAJE_REEMBOLSO_EXCEDE)
+    return pedirReembolso(pedido, { total: esTotalYaReembolsado(pesos, cobrado, reembolsado), mensajeRechazo: MENSAJE_REEMBOLSO_EXCEDE, reintento: true })
   }
-  const total = reembolsado === 0 && pesos === cobrado
+  return pedirReembolso(pedido, { total: reembolsado === 0 && pesos === cobrado, mensajeRechazo: MENSAJE_REEMBOLSO_RECHAZADO, reintento: false })
+}
+
+/**
+ * B-2846: en un reintento, ¿el POST original fue TOTAL (cuerpo vacío)? Solo si lo pedido es el cobro entero y MP ya lo
+ * da por devuelto del todo. Con un saldo parcial devuelto, un POST sin `amount` devolvería el RESTO y Saleor anotaría
+ * el pedido entero: por eso cualquier otro caso manda `amount` explícito.
+ */
+function esTotalYaReembolsado(pesos: number, cobrado: number | null | undefined, reembolsado: number): boolean {
+  return typeof cobrado === 'number' && pesos === cobrado && reembolsado >= cobrado
+}
+
+interface PedidoReembolso {
+  ctx: ContextoFirmado
+  deps: DependenciasReembolso
+  plog: ContextoFirmado['log']
+  idPago: string
+  claveSaleor: string
+  pesos: number
+  amount: unknown
+  fallo: (message: string, extra?: Record<string, unknown>) => Record<string, unknown>
+}
+
+interface ModoReembolso {
+  total: boolean
+  /** El `REFUND_FAILURE` ante un 4xx (salvo 408/429): el rechazo propio o, en un reintento, el de la consulta previa. */
+  mensajeRechazo: string
+  /**
+   * B-2846: la consulta previa ya rechazaba (pago `refunded` o sin saldo) pero el pago es de esta transacción. Puede ser
+   * un reintento de entrega de Saleor tras crear el reembolso (la respuesta se perdió): se repite el POST con la MISMA
+   * `X-Idempotency-Key` y decide Mercado Pago. Si devuelve el reembolso, es el real; si lo rechaza, el fallo es cierto.
+   */
+  reintento: boolean
+}
+
+/** `POST /v1/payments/{id}/refunds` y su traducción a la respuesta de Saleor (tabla de `reembolsarPago`). */
+async function pedirReembolso(p: PedidoReembolso, modo: ModoReembolso) {
+  const { ctx, deps, plog, idPago, claveSaleor, pesos, amount, fallo } = p
+  const { plazo } = ctx
+  const { total, mensajeRechazo, reintento } = modo
+  if (reintento) {
+    plog.warn({ amount, total }, 'La consulta previa rechaza el reembolso: se repite el POST con la misma clave por si es un reintento de Saleor')
+  }
 
   // La consulta previa pudo agotar el plazo: sin tiempo NO se crea nada, y eso sí es un fallo cierto (nada existe en
   // Mercado Pago). Crear con la señal ya abortada solo fabricaría un «desconocido» falso.
   if (plazo.signal.aborted || plazo.restanteMs() <= 0) {
     plog.warn({ amount }, 'Plazo agotado antes de crear el reembolso: no se pide nada a Mercado Pago')
-    return fallo(MENSAJE_REEMBOLSO_SIN_TIEMPO)
+    return fallo(reintento ? mensajeRechazo : MENSAJE_REEMBOLSO_SIN_TIEMPO)
   }
 
   const clave = `reembolso-${claveSaleor}`
@@ -219,7 +287,12 @@ export async function reembolsarPago(ctx: ContextoFirmado, deps: DependenciasRee
     )
     const pspReference = String(reembolso.id)
     const estado = reembolso.status ?? null
-    plog.info({ reembolsoMercadoPago: pspReference, estadoReembolso: estado, total }, 'Reembolso creado en Mercado Pago')
+    plog.info({ reembolsoMercadoPago: pspReference, estadoReembolso: estado, total, reintento }, 'Reembolso creado en Mercado Pago')
+    // En un reintento, un reembolso de OTRO importe no es el de esta petición: no se adopta (nunca se anota de más).
+    if (reintento && typeof reembolso.amount === 'number' && reembolso.amount !== pesos) {
+      plog.error({ reembolsoMercadoPago: pspReference, importeReembolso: reembolso.amount, amount, revisionHumana: true }, 'Mercado Pago devolvió un reembolso de otro importe con la misma clave: no se adopta')
+      return fallo(mensajeRechazo)
+    }
     if (estado === 'approved') return { result: 'REFUND_SUCCESS', ...(amount === undefined ? {} : { amount }), pspReference }
     if (estado !== null && REEMBOLSO_FALLIDO.has(estado)) {
       plog.warn({ reembolsoMercadoPago: pspReference, estadoReembolso: estado }, 'Mercado Pago no aprobó el reembolso')
@@ -230,8 +303,8 @@ export async function reembolsarPago(ctx: ContextoFirmado, deps: DependenciasRee
     return { pspReference }
   } catch (err) {
     if (esRechazoDefinitivo(err)) {
-      plog.error({ status: err.status, amount }, 'Mercado Pago rechazó crear el reembolso')
-      return fallo(MENSAJE_REEMBOLSO_RECHAZADO)
+      plog[reintento ? 'warn' : 'error']({ status: err.status, amount, reintento }, 'Mercado Pago rechazó crear el reembolso')
+      return fallo(mensajeRechazo)
     }
     // B-1071/B-1077 de wompi: el reembolso pudo crearse. Sin `result` + referencia única: queda REFUND_REQUEST.
     const nivel = plazo.signal.aborted ? 'warn' : 'error'

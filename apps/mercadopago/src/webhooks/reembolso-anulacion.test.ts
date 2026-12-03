@@ -92,7 +92,7 @@ const peticiones = (f: ReturnType<typeof fetchDoble>) =>
     cuerpo: init.body ? JSON.parse(String(init.body)) : undefined,
   }))
 
-async function llamar(ruta: string, cuerpo: unknown, f: ReturnType<typeof fetchDoble>, config: ConfigPagos = ENCENDIDA) {
+async function llamar(ruta: string, cuerpo: unknown, f: ReturnType<typeof fetchDoble>, config: ConfigPagos = ENCENDIDA, ahora?: () => Date) {
   const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), fatal: vi.fn(), child: vi.fn() }
   log.child.mockReturnValue(log)
   const req = { rawBody: JSON.stringify(cuerpo), body: cuerpo, headers: { 'saleor-signature': 'x..y' }, log } as unknown as FastifyRequest
@@ -107,9 +107,12 @@ async function llamar(ruta: string, cuerpo: unknown, f: ReturnType<typeof fetchD
       return reply
     },
   }
-  await manejadoresSincronos(config, { fetchFn: f })[ruta]!(req, reply as unknown as FastifyReply)
+  await manejadoresSincronos(config, { fetchFn: f, ahora })[ruta]!(req, reply as unknown as FastifyReply)
   return { ...estado, log }
 }
+
+/** `llamar` con un reloj fijo (B-2846: vigencia de la preferencia en la anulación). */
+const llamarCon = (ruta: string, cuerpo: unknown, f: ReturnType<typeof fetchDoble>, ahora: () => Date) => llamar(ruta, cuerpo, f, ENCENDIDA, ahora)
 
 /** `idempotencyKey` del evento de Saleor 3.23: los reintentos de entrega de Saleor traen la MISMA (H1). */
 const CLAVE_SALEOR = '0b6f6f3c-6c2a-4a8e-9a3e-1f2e3d4c5b6a'
@@ -128,6 +131,7 @@ beforeEach(() => {
 
 describe('TRANSACTION_REFUND_REQUESTED encendido', () => {
   const ruta = RUTAS_WEBHOOKS.transactionRefund
+  const PREF_ID = '202809963-920c288b-4ebb-40be-966f-700250fa5370'
 
   it('total aprobado → REFUND_SUCCESS con psp = id del reembolso; cuerpo vacío e idempotencia UUID', async () => {
     const f = fetchDoble({ pago: () => json(pago()), reembolsar: () => json({ id: 777, payment_id: 1, amount: 120000, status: 'approved' }, 201) })
@@ -175,12 +179,6 @@ describe('TRANSACTION_REFUND_REQUESTED encendido', () => {
     expect(f).not.toHaveBeenCalled()
   })
 
-  it('importe mayor que el saldo reembolsable → REFUND_FAILURE sin pedir nada', async () => {
-    const f = fetchDoble({ pago: () => json(pago({ transaction_amount_refunded: 110000 })) })
-    const r = await llamar(ruta, REEMBOLSO(20000), f)
-    expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 20000, message: MENSAJE_REEMBOLSO_EXCEDE })
-    expect(peticiones(f).some((p) => p.metodo === 'POST')).toBe(false)
-  })
 
   it.each([
     ['ticket', /efectivo/],
@@ -194,11 +192,120 @@ describe('TRANSACTION_REFUND_REQUESTED encendido', () => {
     expect(peticiones(f).some((p) => p.metodo === 'POST')).toBe(false)
   })
 
-  it('pago no aprobado (p. ej. refunded del todo) → REFUND_FAILURE sin pedir nada', async () => {
-    const f = fetchDoble({ pago: () => json(pago({ status: 'refunded' })) })
+  it.each(['pending', 'rejected', 'cancelled'])('pago %s (nunca cobrado) → REFUND_FAILURE sin pedir nada', async (status) => {
+    const f = fetchDoble({ pago: () => json(pago({ status })) })
     const r = await llamar(ruta, REEMBOLSO(), f)
     expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_PAGO_NO_REEMBOLSABLE })
     expect(peticiones(f).some((p) => p.metodo === 'POST')).toBe(false)
+  })
+
+  // B-2846 (N1): el reembolso se creó y quedó approved, pero la respuesta a Saleor salió 5xx. Saleor reintenta con la
+  // MISMA idempotencyKey y la consulta previa ya ve el pago refunded / sin saldo. Antes se respondía un REFUND_FAILURE
+  // falso sin llegar al POST; ahora se repite el POST con la misma X-Idempotency-Key y decide Mercado Pago.
+  describe('B-2846: reintento de Saleor tras un reembolso ya creado', () => {
+    const clavePost = (f: ReturnType<typeof fetchDoble>) => peticiones(f).find((p) => p.metodo === 'POST')?.headers.get('x-idempotency-key')
+
+    it('pago ya refunded del todo → POST total con la misma clave; MP repite el reembolso → REFUND_SUCCESS real', async () => {
+      const f = fetchDoble({
+        pago: () => json(pago({ status: 'refunded', transaction_amount_refunded: 120000 })),
+        reembolsar: () => json({ id: 777, payment_id: Number(PAGO_ID), amount: 120000, status: 'approved' }, 201),
+      })
+      const r = await llamar(ruta, REEMBOLSO(), f)
+      expect(r.body).toEqual({ result: 'REFUND_SUCCESS', amount: 120000, pspReference: '777' })
+      const post = peticiones(f).find((p) => p.metodo === 'POST')!
+      expect(post.url).toBe(`${URL_API_MERCADOPAGO}/v1/payments/${PAGO_ID}/refunds`)
+      expect(post.cuerpo).toEqual({})
+      expect(clavePost(f)).toBe(`reembolso-${CLAVE_SALEOR}`)
+    })
+
+    it('pago ya refunded y MP rechaza el POST (4xx) → REFUND_FAILURE con el mensaje del rechazo original', async () => {
+      const f = fetchDoble({
+        pago: () => json(pago({ status: 'refunded', transaction_amount_refunded: 120000 })),
+        reembolsar: () => json({ message: 'Payment already refunded' }, 400),
+      })
+      const r = await llamar(ruta, REEMBOLSO(), f)
+      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_PAGO_NO_REEMBOLSABLE })
+      expect(clavePost(f)).toBe(`reembolso-${CLAVE_SALEOR}`)
+    })
+
+    it('importe mayor que el saldo → POST parcial con la misma clave; MP repite el reembolso → REFUND_SUCCESS', async () => {
+      const f = fetchDoble({
+        pago: () => json(pago({ transaction_amount_refunded: 110000 })),
+        reembolsar: () => json({ id: 801, amount: 20000, status: 'approved' }, 201),
+      })
+      const r = await llamar(ruta, REEMBOLSO(20000), f)
+      expect(r.body).toEqual({ result: 'REFUND_SUCCESS', amount: 20000, pspReference: '801' })
+      expect(peticiones(f).find((p) => p.metodo === 'POST')!.cuerpo).toEqual({ amount: 20000 })
+      expect(clavePost(f)).toBe(`reembolso-${CLAVE_SALEOR}`)
+    })
+
+    it('importe mayor que el saldo y MP rechaza (4xx) → REFUND_FAILURE «supera lo que queda»', async () => {
+      const f = fetchDoble({ pago: () => json(pago({ transaction_amount_refunded: 110000 })), reembolsar: () => json({}, 400) })
+      const r = await llamar(ruta, REEMBOLSO(20000), f)
+      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 20000, message: MENSAJE_REEMBOLSO_EXCEDE })
+    })
+
+    it('un saldo parcial ya reembolsado NUNCA se convierte en total: el reintento manda amount explícito', async () => {
+      // Pedido = cobrado con 20000 ya devueltos: un POST sin amount devolvería el resto (100000) y Saleor registraría 120000.
+      const f = fetchDoble({ pago: () => json(pago({ transaction_amount_refunded: 20000 })), reembolsar: () => json({}, 400) })
+      const r = await llamar(ruta, REEMBOLSO(120000), f)
+      expect(peticiones(f).find((p) => p.metodo === 'POST')!.cuerpo).toEqual({ amount: 120000 })
+      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_REEMBOLSO_EXCEDE })
+    })
+
+    it('MP devuelve un reembolso con OTRO importe → REFUND_FAILURE original + revisión humana (no se adopta)', async () => {
+      const f = fetchDoble({
+        pago: () => json(pago({ status: 'refunded', transaction_amount_refunded: 120000 })),
+        reembolsar: () => json({ id: 802, amount: 5000, status: 'approved' }, 201),
+      })
+      const r = await llamar(ruta, REEMBOLSO(), f)
+      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_PAGO_NO_REEMBOLSABLE })
+      expect(r.log.error).toHaveBeenCalledWith(expect.objectContaining({ revisionHumana: true }), expect.any(String))
+    })
+
+    it('reintento con 5xx al crear → estado desconocido: asíncrona con referencia sin id (la conciliación lo casa)', async () => {
+      const f = fetchDoble({ pago: () => json(pago({ status: 'refunded', transaction_amount_refunded: 120000 })), reembolsar: () => json({}, 502) })
+      const r = await llamar(ruta, REEMBOLSO(), f)
+      expect(r.body).toEqual({ pspReference: `${PAGO_ID}:reembolso-sin-id:${CLAVE_SALEOR}` })
+    })
+
+    it('psp de la preferencia y el único pago ya refunded → POST sobre ese pago con la misma clave → REFUND_SUCCESS', async () => {
+      const f = fetchDoble({
+        buscar: () => busqueda(pago({ id: 42, status: 'rejected' }), pago({ status: 'refunded', transaction_amount_refunded: 120000 })),
+        reembolsar: () => json({ id: 803, amount: 120000, status: 'approved' }, 201),
+      })
+      const r = await llamar(ruta, REEMBOLSO(120000, PREF_ID), f)
+      expect(r.body).toEqual({ result: 'REFUND_SUCCESS', amount: 120000, pspReference: '803' })
+      expect(peticiones(f).find((p) => p.metodo === 'POST')!.url).toBe(`${URL_API_MERCADOPAGO}/v1/payments/${PAGO_ID}/refunds`)
+      expect(clavePost(f)).toBe(`reembolso-${CLAVE_SALEOR}`)
+    })
+
+    it('psp de la preferencia, pago ya refunded y MP rechaza (4xx) → REFUND_FAILURE «no hay un pago aprobado»', async () => {
+      const f = fetchDoble({ buscar: () => busqueda(pago({ status: 'refunded', transaction_amount_refunded: 120000 })), reembolsar: () => json({}, 400) })
+      const r = await llamar(ruta, REEMBOLSO(120000, PREF_ID), f)
+      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_REEMBOLSO_SIN_PAGO })
+    })
+
+    it('psp de la preferencia con DOS pagos refunded → REFUND_FAILURE sin POST (no se adivina cuál)', async () => {
+      const f = fetchDoble({ buscar: () => busqueda(pago({ id: 2, status: 'refunded' }), pago({ id: 1, status: 'refunded' })) })
+      const r = await llamar(ruta, REEMBOLSO(120000, PREF_ID), f)
+      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_REEMBOLSO_SIN_PAGO })
+      expect(peticiones(f).some((p) => p.metodo === 'POST')).toBe(false)
+    })
+
+    it('pago ajeno ya refunded → REFUND_FAILURE «ajeno» SIN POST (la pertenencia se comprueba antes)', async () => {
+      const f = fetchDoble({ pago: () => json(pago({ status: 'refunded', external_reference: 'saleor-otra' })), reembolsar: () => json({ id: 1, status: 'approved' }, 201) })
+      const r = await llamar(ruta, REEMBOLSO(), f)
+      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_PAGO_AJENO })
+      expect(peticiones(f).some((p) => p.metodo === 'POST')).toBe(false)
+    })
+
+    it('pago ajeno con importe mayor que el saldo → REFUND_FAILURE «ajeno» SIN POST', async () => {
+      const f = fetchDoble({ pago: () => json(pago({ transaction_amount_refunded: 110000, external_reference: 'saleor-otra' })) })
+      const r = await llamar(ruta, REEMBOLSO(20000), f)
+      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 20000, message: MENSAJE_PAGO_AJENO })
+      expect(peticiones(f).some((p) => p.metodo === 'POST')).toBe(false)
+    })
   })
 
   it('pago de otra referencia → REFUND_FAILURE + revisión humana, sin pedir nada', async () => {
@@ -256,8 +363,7 @@ describe('TRANSACTION_REFUND_REQUESTED encendido', () => {
 
   // Revisión B-2822: `transactionEventReport` no cambia el psp de la transacción si ya lo tenía (la preferencia), así
   // que un cobro llegado por notificación o conciliación deja el psp de la PREFERENCIA. El pago se busca entonces por
-  // external_reference.
-  const PREF_ID = '202809963-920c288b-4ebb-40be-966f-700250fa5370'
+  // external_reference (`PREF_ID`, arriba).
 
   it.each([
     ['psp de la preferencia', PREF_ID],
@@ -355,6 +461,91 @@ describe('TRANSACTION_CANCELATION_REQUESTED encendido', () => {
     expect(ps.map((p) => p.url)).toEqual([`${URL_API_MERCADOPAGO}/checkout/preferences/pref-1`, `${URL_API_MERCADOPAGO}/v1/payments/${PAGO_ID}`])
     expect(ps[0]!.cuerpo).toEqual({ expires: true, expiration_date_to: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}-05:00$/) })
     expect(ps[0]!.headers.get('x-idempotency-key')).toBe(`vencer-${CLAVE_SALEOR}`)
+  })
+
+  // B-2846 (N2): la preferencia se crea antes que cualquier pago suyo, así que el `date_created` del pago más antiguo
+  // + `EXPIRACION_PREFERENCIA_MS` acota por arriba su vencimiento. Pasado ese instante (y la holgura de reloj) ya venció:
+  // no se manda el PUT, que MP puede rechazar (4xx) sobre una preferencia vencida y bloquear la anulación para siempre.
+  describe('B-2846: preferencia ya vencida', () => {
+    const haceMin = (min: number) => new Date(Date.now() - min * 60_000).toISOString()
+
+    it('pago pendiente de hace horas (efectivo) → sin PUT de la preferencia y CANCEL_SUCCESS', async () => {
+      const f = fetchDoble({
+        buscar: () => busqueda(pago({ status: 'pending', date_created: haceMin(3 * 60) })),
+        cancelar: () => json(pago({ status: 'cancelled' })),
+        vencer: () => json({ error: 'invalid_expiration_date_to' }, 400),
+      })
+      const r = await llamar(ruta, ANULACION, f)
+      expect(r.body).toEqual({ result: 'CANCEL_SUCCESS', amount: 120000, pspReference: PAGO_ID })
+      expect(peticiones(f).some((p) => p.url.includes('/checkout/preferences/'))).toBe(false)
+    })
+
+    it('vencida aunque el psp ya no tenga forma de preferencia → no hace falta vencerla: CANCEL_SUCCESS', async () => {
+      const f = fetchDoble({ buscar: () => busqueda(pago({ status: 'pending', date_created: haceMin(3 * 60) })), cancelar: () => json(pago({ status: 'cancelled' })) })
+      const r = await llamar(ruta, { ...ANULACION, transaction: { id: TX_ID, pspReference: PAGO_ID } }, f)
+      expect(r.body).toEqual({ result: 'CANCEL_SUCCESS', amount: 120000, pspReference: PAGO_ID })
+    })
+
+    it('decide el pago MÁS ANTIGUO de la referencia (no solo los anulables)', async () => {
+      const f = fetchDoble({
+        buscar: () => busqueda(pago({ id: 2, status: 'pending', date_created: haceMin(5) }), pago({ id: 1, status: 'rejected', date_created: haceMin(3 * 60) })),
+        cancelar: () => json(pago({ id: 2, status: 'cancelled' })),
+      })
+      const r = await llamar(ruta, ANULACION, f)
+      expect(r.body).toEqual({ result: 'CANCEL_SUCCESS', amount: 120000, pspReference: '2' })
+      expect(peticiones(f).some((p) => p.url.includes('/checkout/preferences/'))).toBe(false)
+    })
+
+    it('preferencia vigente (pago de hace 5 min) → PUT de vencimiento como antes, y luego anula', async () => {
+      const f = fetchDoble({
+        buscar: () => busqueda(pago({ status: 'pending', date_created: haceMin(5) })),
+        cancelar: () => json(pago({ status: 'cancelled' })),
+        vencer: () => json(PREF_VENCIDA),
+      })
+      const r = await llamar(ruta, ANULACION, f)
+      expect(r.body).toMatchObject({ result: 'CANCEL_SUCCESS' })
+      const ps = peticiones(f).filter((p) => p.metodo === 'PUT')
+      expect(ps.map((p) => p.url)).toEqual([`${URL_API_MERCADOPAGO}/checkout/preferences/pref-1`, `${URL_API_MERCADOPAGO}/v1/payments/${PAGO_ID}`])
+    })
+
+    it('preferencia vigente y MP rechaza el PUT → CANCEL_FAILURE sin anular (M1 intacto)', async () => {
+      const f = fetchDoble({
+        buscar: () => busqueda(pago({ status: 'pending', date_created: haceMin(5) })),
+        cancelar: () => json(pago({ status: 'cancelled' })),
+        vencer: () => json({}, 400),
+      })
+      const r = await llamar(ruta, ANULACION, f)
+      expect(r.body).toEqual({ result: 'CANCEL_FAILURE', amount: 120000, message: MENSAJE_ANULACION_FALLIDA })
+      expect(putsPago(f)).toHaveLength(0)
+    })
+
+    it('justo dentro de vigencia + holgura (pago de hace 33 min) → aún se manda el PUT', async () => {
+      const f = fetchDoble({ buscar: () => busqueda(pago({ status: 'pending', date_created: haceMin(33) })), cancelar: () => json(pago({ status: 'cancelled' })), vencer: () => json(PREF_VENCIDA) })
+      await llamar(ruta, ANULACION, f)
+      expect(peticiones(f).some((p) => p.url.includes('/checkout/preferences/'))).toBe(true)
+    })
+
+    it('LOW: el cuerpo del PUT es determinista para la misma clave: expiration_date_to = date_created del pago más antiguo', async () => {
+      const creado = '2026-12-03T09:10:11.000-05:00'
+      const reciente = new Date(Date.parse(creado)).getTime()
+      const f = fetchDoble({ buscar: () => busqueda(pago({ status: 'pending', date_created: creado })), cancelar: () => json(pago({ status: 'cancelled' })), vencer: () => json(PREF_VENCIDA) })
+      const ahora = () => new Date(reciente + 60_000)
+      await llamarCon(ruta, ANULACION, f, ahora)
+      await llamarCon(ruta, ANULACION, f, () => new Date(reciente + 120_000))
+      const cuerpos = peticiones(f).filter((p) => p.url.includes('/checkout/preferences/')).map((p) => p.cuerpo)
+      expect(cuerpos).toEqual([
+        { expires: true, expiration_date_to: '2026-12-03T09:10:11.000-05:00' },
+        { expires: true, expiration_date_to: '2026-12-03T09:10:11.000-05:00' },
+      ])
+    })
+
+    it('un date_created en el futuro (reloj de MP adelantado) no aplaza el vencimiento: se usa ahora', async () => {
+      const ahora = new Date('2026-12-03T14:00:00.000Z')
+      const f = fetchDoble({ buscar: () => busqueda(pago({ status: 'pending', date_created: '2026-12-03T14:03:00.000Z' })), cancelar: () => json(pago({ status: 'cancelled' })), vencer: () => json(PREF_VENCIDA) })
+      await llamarCon(ruta, ANULACION, f, () => ahora)
+      const put = peticiones(f).find((p) => p.url.includes('/checkout/preferences/'))!
+      expect(put.cuerpo).toEqual({ expires: true, expiration_date_to: '2026-12-03T09:00:00.000-05:00' })
+    })
   })
 
   it.each([

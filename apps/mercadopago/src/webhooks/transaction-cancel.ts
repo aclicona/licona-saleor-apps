@@ -12,6 +12,7 @@ import {
 import { MercadoPagoHttpError, MercadoPagoSinRespuesta } from '../mercadopago/error.js'
 import { estadoParaLog } from '../mercadopago/estados.js'
 import type { ClienteMercadoPago, PagoMercadoPago } from '../mercadopago/tipos.js'
+import { EXPIRACION_PREFERENCIA_MS } from './transaction-initialize.js'
 import { crearManejadorApagado, type Manejador } from './manejador-apagado.js'
 import { crearManejadorFirmado, type ContextoFirmado } from './manejador-firmado.js'
 
@@ -21,8 +22,12 @@ const ANULABLES: ReadonlySet<string> = new Set(['pending', 'in_process'])
 /** `pspReference` con forma de id de preferencia (no un id numérico de pago): `<collector>-<uuid>` en la práctica. */
 const PSP_PREFERENCIA = /^(?!\d+$)[A-Za-z0-9_-]{1,128}$/
 
+/** Holgura de reloj entre Mercado Pago (`date_created`) y este proceso antes de dar la preferencia por vencida. */
+export const HOLGURA_RELOJ_MS = 5 * 60_000
+
 export interface DependenciasAnulacion {
   mercadopago: Pick<ClienteMercadoPago, 'buscarPagosPorReferencia' | 'cancelar' | 'vencerPreferencia'>
+  ahora: () => Date
 }
 
 function prop(o: unknown, clave: string): unknown {
@@ -33,6 +38,16 @@ function resumenError(err: unknown): Record<string, unknown> {
   if (err instanceof MercadoPagoHttpError) return { tipo: err.name, status: err.status }
   if (err instanceof MercadoPagoSinRespuesta) return { tipo: err.name, abortada: err.abortada }
   return { tipo: err instanceof Error ? err.name : typeof err }
+}
+
+/**
+ * Instante (ms) del pago más antiguo de la referencia, o `undefined` si ninguno trae un `date_created` legible. La
+ * preferencia se crea ANTES que cualquier pago suyo (B-2846), así que su vencimiento (`transaction-initialize`:
+ * creación + `EXPIRACION_PREFERENCIA_MS`) nunca es posterior a este instante + `EXPIRACION_PREFERENCIA_MS`.
+ */
+function primerPago(pagos: PagoMercadoPago[]): number | undefined {
+  const fechas = pagos.map((p) => (typeof p.date_created === 'string' ? Date.parse(p.date_created) : Number.NaN)).filter(Number.isFinite)
+  return fechas.length > 0 ? Math.min(...fechas) : undefined
 }
 
 /**
@@ -59,6 +74,15 @@ function resumenError(err: unknown): Record<string, unknown> {
  * (psp sin forma de preferencia o MP falla), `CANCEL_FAILURE` sin anular nada. [NV] que una preferencia vencida deje
  * de admitir pagos ya iniciados; por eso la conciliación y la notificación marcan revisión humana si aparece un
  * cobro aprobado sobre una transacción anulada.
+ *
+ * B-2846: si la preferencia YA venció no se manda el PUT (MP puede rechazarlo con 4xx y la anulación quedaría siempre
+ * en `CANCEL_FAILURE`, típico de un pago en efectivo pendiente días). El payload del evento solo trae `id` y
+ * `pspReference` (ampliar la subscription exige reinstalar, B-406), así que el vencimiento se acota con lo que ya se
+ * tiene: el `date_created` del pago más antiguo (`primerPago`) + `EXPIRACION_PREFERENCIA_MS` + `HOLGURA_RELOJ_MS` < ahora.
+ * Es condición suficiente, no exacta: si el primer pago llegó tarde, la preferencia puede llevar hasta 30 min vencida
+ * sin que se note, y entonces se sigue mandando el PUT como antes. El cuerpo del PUT es determinista para la misma
+ * clave (`vencer-<clave>`): `expiration_date_to` = ese `date_created` (ya pasado), no `ahora`; sin fecha legible se
+ * usa `ahora` como antes.
  */
 export async function anularPago({ cuerpo, log, plazo }: ContextoFirmado, deps: DependenciasAnulacion) {
   const amount = importeDelEvento(cuerpo)
@@ -94,16 +118,24 @@ export async function anularPago({ cuerpo, log, plazo }: ContextoFirmado, deps: 
     return fallo(MENSAJE_ANULACION_SIN_PENDIENTE)
   }
 
-  const psp = prop(prop(cuerpo, 'transaction'), 'pspReference')
-  if (typeof psp !== 'string' || !PSP_PREFERENCIA.test(psp)) {
-    log.error({ revisionHumana: true }, 'pspReference sin forma de preferencia: no se puede vencer; no se anula')
-    return fallo(MENSAJE_ANULACION_FALLIDA)
-  }
-  try {
-    await deps.mercadopago.vencerPreferencia(psp, { ahora: new Date(), claveIdempotencia: `vencer-${claveSaleor}` }, plazo.signal)
-  } catch (err) {
-    log.error({ ...resumenError(err), abortado: plazo.signal.aborted }, 'No se pudo vencer la preferencia: CANCEL_FAILURE sin anular')
-    return fallo(MENSAJE_ANULACION_FALLIDA)
+  const inicio = primerPago(pagos)
+  const ahora = deps.ahora()
+  if (inicio !== undefined && inicio + EXPIRACION_PREFERENCIA_MS + HOLGURA_RELOJ_MS < ahora.getTime()) {
+    log.info({}, 'La preferencia ya venció (primer pago + vigencia): no hace falta vencerla')
+  } else {
+    const psp = prop(prop(cuerpo, 'transaction'), 'pspReference')
+    if (typeof psp !== 'string' || !PSP_PREFERENCIA.test(psp)) {
+      log.error({ revisionHumana: true }, 'pspReference sin forma de preferencia: no se puede vencer; no se anula')
+      return fallo(MENSAJE_ANULACION_FALLIDA)
+    }
+    try {
+      // Nunca en el futuro: un `date_created` adelantado (reloj de MP) dejaría la preferencia viva unos minutos más.
+      const venceEn = inicio === undefined || inicio > ahora.getTime() ? ahora : new Date(inicio)
+      await deps.mercadopago.vencerPreferencia(psp, { venceEn, claveIdempotencia: `vencer-${claveSaleor}` }, plazo.signal)
+    } catch (err) {
+      log.error({ ...resumenError(err), abortado: plazo.signal.aborted }, 'No se pudo vencer la preferencia: CANCEL_FAILURE sin anular')
+      return fallo(MENSAJE_ANULACION_FALLIDA)
+    }
   }
 
   const anulados: string[] = []
