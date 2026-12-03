@@ -51,6 +51,17 @@ function dobleFetch(...pasos: Paso[]) {
   return { fetch: fn as unknown as typeof fetch, llamadas }
 }
 
+/** Cabeceras con `status` y un cuerpo que nunca termina; solo el abort de la señal lo corta. */
+const cuerpoInterminable = (status: number) => (init: RequestInit) => {
+  const flujo = new ReadableStream<Uint8Array>({
+    start(c) {
+      c.enqueue(new TextEncoder().encode('{"id": "uuid-'))
+      init.signal?.addEventListener('abort', () => c.error(new DOMException('abortado', 'AbortError')))
+    },
+  })
+  return Promise.resolve(new Response(flujo, { status, headers: { 'Content-Type': 'application/json' } }))
+}
+
 const cabeceras = (init: RequestInit) => init.headers as Record<string, string>
 
 async function errorDe(p: Promise<unknown>): Promise<ErrorSiigo> {
@@ -229,6 +240,25 @@ describe('cliente de Siigo: clasificación de errores de crearFactura', () => {
     const e = await errorDe(cliente(fetch, { timeoutMs: 5 }).crearFactura(CUERPO))
     expect(e).toMatchObject({ clase: 'ambiguo', operacion: 'crear_factura' })
     expect(señal?.aborted).toBe(true)
+  })
+
+  it('2xx con cuerpo que nunca termina → vence el tope leyendo el cuerpo → ambiguo', async () => {
+    const { fetch } = dobleFetch(auth(), cuerpoInterminable(201))
+    const e = await errorDe(cliente(fetch, { timeoutMs: 5 }).crearFactura(CUERPO))
+    expect(e).toMatchObject({ clase: 'ambiguo', operacion: 'crear_factura', status: 201 })
+    expect(e.motivo).toMatch(/timeout leyendo/)
+  })
+
+  it('400 con cuerpo que nunca termina → vence el tope; el status manda: validacion sin códigos', async () => {
+    const { fetch } = dobleFetch(auth(), cuerpoInterminable(400))
+    expect(await errorDe(cliente(fetch, { timeoutMs: 5 }).crearFactura(CUERPO))).toMatchObject({ clase: 'validacion', codigos: [] })
+  })
+
+  it('POST /auth con cuerpo que nunca termina → no_creada', async () => {
+    const { fetch, llamadas } = dobleFetch(cuerpoInterminable(200))
+    const e = await errorDe(cliente(fetch, { timeoutMs: 5 }).crearFactura(CUERPO))
+    expect(e).toMatchObject({ clase: 'no_creada', operacion: 'auth' })
+    expect(llamadas).toHaveLength(1)
   })
 
   it('2xx sin id → ambiguo (pudo crearse y no sabemos cuál)', async () => {

@@ -50,12 +50,21 @@ const VARIABLES_CODIGOS = ['SIIGO_CODIGO_ENVIO'] as const
  */
 const VARIABLES_DECISIONES = ['SIIGO_PRECIOS_INCLUYEN_IVA'] as const
 
+/**
+ * Acceso a Saleor con el token de la App (leer el pedido y escribir la marca).
+ * Se validan al arrancar para no descubrir su falta en el primer webhook pagado.
+ * Ojo: el token lo entrega Saleor al instalar la App (`/api/register`), así que la
+ * instalación se hace con la facturación apagada y se enciende después.
+ */
+const VARIABLES_SALEOR = ['SALEOR_API_URL', 'SALEOR_APP_TOKEN'] as const
+
 /** Todas las variables obligatorias cuando la facturación está activa. */
 export const VARIABLES_REQUERIDAS = [
   ...VARIABLES_CREDENCIALES,
   ...VARIABLES_IDS_CATALOGO,
   ...VARIABLES_CODIGOS,
   ...VARIABLES_DECISIONES,
+  ...VARIABLES_SALEOR,
 ] as const
 
 export interface ConfigSiigo {
@@ -108,6 +117,8 @@ const esquemaSiigo = z.object({
   SIIGO_FORMA_PAGO_ID: enteroPositivo,
   SIIGO_IMPUESTO_IVA_ID: enteroPositivo,
   SIIGO_CODIGO_ENVIO: texto,
+  SALEOR_API_URL: texto,
+  SALEOR_APP_TOKEN: texto,
   SIIGO_PRECIOS_INCLUYEN_IVA: z.enum(['true', 'false']).transform((v) => v === 'true'),
 })
 

@@ -26,6 +26,17 @@ function dobleFetch(...pasos: Array<Response | Error | ((init: RequestInit) => P
   return { fetch: fn as unknown as typeof fetch, llamadas }
 }
 
+/** Cabeceras con `status` y un cuerpo que nunca termina; solo el abort de la señal lo corta. */
+const cuerpoInterminable = (status: number) => (init: RequestInit) => {
+  const flujo = new ReadableStream<Uint8Array>({
+    start(c) {
+      c.enqueue(new TextEncoder().encode('{"id": "uuid-'))
+      init.signal?.addEventListener('abort', () => c.error(new DOMException('abortado', 'AbortError')))
+    },
+  })
+  return Promise.resolve(new Response(flujo, { status, headers: { 'Content-Type': 'application/json' } }))
+}
+
 const cliente = (f: typeof fetch, timeoutMs?: number) =>
   crearClienteSaleor({ apiUrl: 'https://saleor.test/graphql/', token: 'tok-app', fetch: f, timeoutMs })
 
@@ -163,6 +174,11 @@ describe('cliente de Saleor: leerPedido', () => {
       )
     const { fetch } = dobleFetch(colgado)
     expect(await errorDe(cliente(fetch, 5).leerPedido('x'))).toMatchObject({ tipo: 'timeout' })
+  })
+
+  it('cabeceras 200 y cuerpo que nunca termina → vence el tope → ErrorSaleor timeout', async () => {
+    const { fetch } = dobleFetch(cuerpoInterminable(200))
+    expect(await errorDe(cliente(fetch, 5).leerPedido('x'))).toMatchObject({ tipo: 'timeout', status: 200 })
   })
 })
 

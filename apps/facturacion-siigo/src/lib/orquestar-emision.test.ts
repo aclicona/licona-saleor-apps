@@ -4,7 +4,7 @@ import type { ConfigSiigo } from '../config.js'
 import { ErrorSiigo, type ClienteSiigo, type FacturaCreada } from '../providers/siigo/cliente.js'
 import type { CuerpoFacturaSiigo, PedidoParaFacturar } from '../providers/siigo/mapear-factura.js'
 import { leerMarca, type MarcaFacturacion } from './idempotencia.js'
-import { crearOrquestadorEmision, type LoggerEmision } from './orquestar-emision.js'
+import { INTENTOS_SALEOR, crearOrquestadorEmision, type LoggerEmision } from './orquestar-emision.js'
 import { ErrorSaleor, type ClienteSaleor, type PedidoLeido } from './saleor-client.js'
 
 const ORDER_ID = 'T3JkZXI6MQ=='
@@ -45,7 +45,9 @@ function saleorDoble(opciones: {
   /** Simula a otro escritor: cambia la marca justo después de nuestra escritura en_curso. */
   pisarTrasEnCurso?: string
 } = {}) {
-  let marca: string | null = opciones.marcaInicial ?? null
+  // privateMetadata por pedido; `marcaInicial` es la de cualquier pedido aún no escrito.
+  const marcas = new Map<string, string | null>()
+  const marcaDe = (id: string) => (marcas.has(id) ? marcas.get(id)! : (opciones.marcaInicial ?? null))
   const pedido = opciones.pedido === undefined ? pedidoBase() : opciones.pedido
   let lecturas = 0
   let escrituras = 0
@@ -58,21 +60,21 @@ function saleorDoble(opciones: {
       await Promise.resolve()
       if (falla(opciones.fallarLectura, lecturas)) throw new ErrorSaleor('timeout', 'sin respuesta')
       if (!pedido) return null
-      return { id, pedido, marcaCruda: marca }
+      return { id, pedido, marcaCruda: marcaDe(id) }
     },
-    async escribirMarca(_id, nueva) {
+    async escribirMarca(id, nueva) {
       escrituras++
       await Promise.resolve()
       if (falla(opciones.fallarEscritura, escrituras)) throw new ErrorSaleor('mutacion', 'no', undefined, ['GRAPHQL_ERROR'])
       escritas.push(nueva)
-      marca = JSON.stringify(nueva)
-      if (nueva.estado === 'en_curso' && opciones.pisarTrasEnCurso) marca = opciones.pisarTrasEnCurso
+      marcas.set(id, JSON.stringify(nueva))
+      if (nueva.estado === 'en_curso' && opciones.pisarTrasEnCurso) marcas.set(id, opciones.pisarTrasEnCurso)
     },
   }
   return {
     cliente,
     escritas,
-    marcaActual: () => leerMarca(marca),
+    marcaActual: (id = ORDER_ID) => leerMarca(marcaDe(id)),
     estados: () => escritas.map((m) => m.estado),
   }
 }
@@ -91,8 +93,20 @@ function logDoble() {
   return { log: log as LoggerEmision, todo: () => JSON.stringify([log.info.mock.calls, log.warn.mock.calls, log.error.mock.calls]), espia: log }
 }
 
+/** Nonces deterministas: `n-1`, `n-2`… por orquestador. */
+function contadorNonce() {
+  let n = 0
+  return () => `n-${++n}`
+}
+
 function montar(saleor = saleorDoble(), siigo = siigoDoble(), config: ConfigSiigo = CONFIG) {
-  const orq = crearOrquestadorEmision({ saleor: saleor.cliente, siigo: siigo.cliente, config, ahora: () => INSTANTE })
+  const orq = crearOrquestadorEmision({
+    saleor: saleor.cliente,
+    siigo: siigo.cliente,
+    config,
+    ahora: () => INSTANTE,
+    nonce: contadorNonce(),
+  })
   return { orq, saleor, siigo }
 }
 
@@ -115,7 +129,7 @@ describe('orquestar emisión — camino feliz e idempotencia', () => {
     const saleor = saleorDoble({ marcaInicial: marcaCruda({ estado: 'pendiente', intentos: 2 }) })
     const { orq } = montar(saleor)
     await orq.emitir(ORDER_ID, logDoble().log)
-    expect(saleor.escritas[0]).toEqual({ estado: 'en_curso', intentoEn: INSTANTE.toISOString(), intentos: 3 })
+    expect(saleor.escritas[0]).toEqual({ estado: 'en_curso', intentoEn: INSTANTE.toISOString(), intentos: 3, nonce: 'n-1' })
     expect(saleor.marcaActual()).toMatchObject({ marca: { estado: 'emitida', intentos: 3 } })
   })
 
@@ -151,12 +165,61 @@ describe('orquestar emisión — camino feliz e idempotencia', () => {
     expect(siigo.crearFactura).toHaveBeenCalledTimes(1)
   })
 
-  it('carrera: dos webhooks simultáneos del mismo pedido → una sola llamada a crearFactura', async () => {
+  it('carrera: dos webhooks simultáneos del mismo pedido → una sola llamada a crearFactura; el segundo, 503', async () => {
     const { orq, siigo } = montar()
     const [a, b] = await Promise.all([orq.emitir(ORDER_ID, logDoble().log), orq.emitir(ORDER_ID, logDoble().log)])
     expect(siigo.crearFactura).toHaveBeenCalledTimes(1)
-    expect([a.cuerpo.facturacion, b.cuerpo.facturacion].sort()).toEqual(['emitida', 'en_curso'])
-    expect(b).toEqual({ status: 200, cuerpo: { facturacion: 'en_curso', motivo: 'webhook_concurrente' } })
+    expect(a.cuerpo.facturacion).toBe('emitida')
+    expect(b).toEqual({ status: 503, cuerpo: { facturacion: 'en_curso', motivo: 'webhook_concurrente' } })
+  })
+
+  it('H1: reintento de Saleor durante una emisión lenta → 503; la primera acaba en no_creada → pendiente; la siguiente entrega emite', async () => {
+    const saleor = saleorDoble()
+    const siigo = siigoDoble()
+    let soltar: (e: Error) => void = () => undefined
+    siigo.crearFactura.mockImplementationOnce(() => new Promise<FacturaCreada>((_r, rechazar) => (soltar = rechazar)))
+    const { orq } = montar(saleor, siigo)
+
+    const primera = orq.emitir(ORDER_ID, logDoble().log)
+    await vi.waitFor(() => expect(siigo.crearFactura).toHaveBeenCalledTimes(1))
+    const { log, espia } = logDoble()
+    expect(await orq.emitir(ORDER_ID, log)).toEqual({ status: 503, cuerpo: { facturacion: 'en_curso', motivo: 'webhook_concurrente' } })
+    expect(espia.warn).toHaveBeenCalled()
+
+    soltar(new ErrorSiigo('no_creada', 'crear_factura', 'límite de peticiones', 429))
+    expect((await primera).status).toBe(503)
+    expect(saleor.marcaActual()).toMatchObject({ marca: { estado: 'pendiente' } })
+
+    expect((await orq.emitir(ORDER_ID, logDoble().log)).cuerpo.facturacion).toBe('emitida')
+    expect(siigo.crearFactura).toHaveBeenCalledTimes(2)
+  })
+
+  it('M2: dos escritores sin candado común, mismo reloj y mismo intento → solo uno emite (el nonce los distingue)', async () => {
+    const saleor = saleorDoble()
+    const siigo = siigoDoble()
+    const otro = () =>
+      crearOrquestadorEmision({ saleor: saleor.cliente, siigo: siigo.cliente, config: CONFIG, ahora: () => INSTANTE })
+    const [a, b] = await Promise.all([otro().emitir(ORDER_ID, logDoble().log), otro().emitir(ORDER_ID, logDoble().log)])
+    expect(siigo.crearFactura).toHaveBeenCalledTimes(1)
+    expect([a.cuerpo.motivo ?? a.cuerpo.facturacion, b.cuerpo.motivo ?? b.cuerpo.facturacion].sort()).toEqual([
+      'emitida',
+      'marca_cambio_al_releer',
+    ])
+  })
+
+  it('M2: la marca releída difiere SOLO en el nonce (otro escritor) → no emite', async () => {
+    const otra = marcaCruda({ estado: 'en_curso', intentoEn: INSTANTE.toISOString(), intentos: 1, nonce: 'de-otro' })
+    const { orq, siigo } = montar(saleorDoble({ pisarTrasEnCurso: otra }))
+    expect((await orq.emitir(ORDER_ID, logDoble().log)).cuerpo.motivo).toBe('marca_cambio_al_releer')
+    expect(siigo.crearFactura).not.toHaveBeenCalled()
+  })
+
+  it('las marcas finales no llevan el nonce', async () => {
+    const saleor = saleorDoble()
+    const { orq } = montar(saleor)
+    await orq.emitir(ORDER_ID, logDoble().log)
+    expect(saleor.escritas[0]).toHaveProperty('nonce', 'n-1')
+    expect(saleor.escritas[1]).not.toHaveProperty('nonce')
   })
 
   it('el candado es por pedido: dos pedidos distintos a la vez emiten los dos', async () => {
@@ -334,6 +397,47 @@ describe('orquestar emisión — SIIGO_ENVIAR_DIAN', () => {
     await sin.orq.emitir(ORDER_ID, logDoble().log)
     const precio = (s: typeof con) => s.siigo.crearFactura.mock.calls[0]![0].items[0]!.price
     expect(precio(con)).toBeGreaterThan(precio(sin))
+  })
+})
+
+describe('orquestar emisión — M1: omisiones y reintentos agotados en warn/error', () => {
+  it('ya_emitida va en info, sin warn', async () => {
+    const { orq } = montar(saleorDoble({ marcaInicial: marcaCruda({ estado: 'emitida', intentos: 1 }) }))
+    const { log, espia } = logDoble()
+    await orq.emitir(ORDER_ID, log)
+    expect(espia.info).toHaveBeenCalledWith(expect.objectContaining({ motivo: 'ya_emitida' }), expect.any(String))
+    expect(espia.warn).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['emision_en_curso', { marcaInicial: marcaCruda({ estado: 'en_curso', intentos: 1 }) }],
+    ['requiere_revision_humana', { marcaInicial: marcaCruda({ estado: 'revision_humana', intentos: 1 }) }],
+    ['error_previo', { marcaInicial: marcaCruda({ estado: 'error', intentos: 1 }) }],
+    ['marca_ilegible', { marcaInicial: '{roto' }],
+    ['marca_cambio_al_releer', { pisarTrasEnCurso: marcaCruda({ estado: 'en_curso', intentos: 9 }) }],
+  ] as const)('%s → warn', async (motivo, opciones) => {
+    const { orq } = montar(saleorDoble({ ...opciones }))
+    const { log, espia } = logDoble()
+    await orq.emitir(ORDER_ID, log)
+    expect(espia.warn).toHaveBeenCalledWith(expect.objectContaining({ motivo }), expect.any(String))
+  })
+
+  it(`no_creada en el intento ${INTENTOS_SALEOR} (1 + 5 reintentos) → error «reintentos agotados» con orderId`, async () => {
+    const saleor = saleorDoble({ marcaInicial: marcaCruda({ estado: 'pendiente', intentos: INTENTOS_SALEOR - 1 }) })
+    const { orq } = montar(saleor, siigoDoble(new ErrorSiigo('no_creada', 'crear_factura', 'límite', 429)))
+    const { log, espia } = logDoble()
+    expect((await orq.emitir(ORDER_ID, log)).status).toBe(503)
+    expect(espia.error).toHaveBeenCalledWith(
+      expect.objectContaining({ orderId: ORDER_ID, intentos: INTENTOS_SALEOR }),
+      expect.stringMatching(/^Reintentos agotados/),
+    )
+  })
+
+  it('no_creada antes de agotar reintentos → sin error «reintentos agotados»', async () => {
+    const { orq } = montar(saleorDoble(), siigoDoble(new ErrorSiigo('no_creada', 'crear_factura', 'límite', 429)))
+    const { log, espia } = logDoble()
+    await orq.emitir(ORDER_ID, log)
+    expect(espia.error).not.toHaveBeenCalled()
   })
 })
 

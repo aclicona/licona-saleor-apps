@@ -161,30 +161,37 @@ export function crearClienteSaleor(opciones: OpcionesClienteSaleor): ClienteSale
   const timeoutMs = opciones.timeoutMs ?? TIMEOUT_SALEOR_MS
 
   async function ejecutar<T>(query: string, variables: Record<string, unknown>): Promise<T> {
+    // El tope cubre la petición Y la lectura del cuerpo: cabeceras que llegan con un
+    // cuerpo que nunca termina también son un timeout.
     const controlador = new AbortController()
     const temporizador = setTimeout(() => controlador.abort(), timeoutMs)
     let respuesta: Response
+    let cuerpo: { data?: T | null; errors?: Array<{ message?: unknown }> } | undefined
     try {
-      respuesta = await hacerFetch(opciones.apiUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${opciones.token}` },
-        body: JSON.stringify({ query, variables }),
-        signal: controlador.signal,
-      })
-    } catch (err) {
-      const nombre = (err as { name?: unknown })?.name
-      if (nombre === 'AbortError' || nombre === 'TimeoutError') throw new ErrorSaleor('timeout', `sin respuesta en ${timeoutMs} ms`)
-      throw new ErrorSaleor('red', err instanceof Error ? err.message : String(err))
+      try {
+        respuesta = await hacerFetch(opciones.apiUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${opciones.token}` },
+          body: JSON.stringify({ query, variables }),
+          signal: controlador.signal,
+        })
+      } catch (err) {
+        const nombre = (err as { name?: unknown })?.name
+        if (nombre === 'AbortError' || nombre === 'TimeoutError') throw new ErrorSaleor('timeout', `sin respuesta en ${timeoutMs} ms`)
+        throw new ErrorSaleor('red', err instanceof Error ? err.message : String(err))
+      }
+      try {
+        cuerpo = (await respuesta.json()) as typeof cuerpo
+      } catch {
+        cuerpo = undefined
+      }
+      if (cuerpo === undefined && controlador.signal.aborted) {
+        throw new ErrorSaleor('timeout', `cuerpo sin terminar en ${timeoutMs} ms`, respuesta.status)
+      }
     } finally {
       clearTimeout(temporizador)
     }
 
-    let cuerpo: { data?: T | null; errors?: Array<{ message?: unknown }> } | undefined
-    try {
-      cuerpo = (await respuesta.json()) as typeof cuerpo
-    } catch {
-      cuerpo = undefined
-    }
     const errores = Array.isArray(cuerpo?.errors) ? cuerpo.errors : []
     if (errores.length > 0) {
       const mensajes = errores.map((e) => (typeof e?.message === 'string' ? e.message : '?')).join('; ')

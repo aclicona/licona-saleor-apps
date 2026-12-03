@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { ErrorDeConfiguracion, SIIGO_API_URL_POR_DEFECTO, VARIABLES_REQUERIDAS, cargarConfig } from './config.js'
 
 const SECRETO = 'access-key-que-no-debe-aparecer'
+const TOKEN_APP = 'token-de-la-app-que-no-debe-aparecer'
 
 const COMPLETA = {
   FACTURACION_ACTIVA: 'true',
@@ -14,6 +15,8 @@ const COMPLETA = {
   SIIGO_IMPUESTO_IVA_ID: '13156',
   SIIGO_CODIGO_ENVIO: 'ENVIO',
   SIIGO_PRECIOS_INCLUYEN_IVA: 'true',
+  SALEOR_API_URL: 'https://saleor.example.com/graphql/',
+  SALEOR_APP_TOKEN: TOKEN_APP,
 }
 
 function errorDe(env: NodeJS.ProcessEnv): ErrorDeConfiguracion {
@@ -84,6 +87,19 @@ describe('facturación activa', () => {
     expect(no.activa && no.siigo.preciosIncluyenIva).toBe(false)
     expect(errorDe({ ...COMPLETA, SIIGO_PRECIOS_INCLUYEN_IVA: 'TRUE' }).variables).toEqual(['SIIGO_PRECIOS_INCLUYEN_IVA'])
     expect(errorDe({ ...COMPLETA, SIIGO_PRECIOS_INCLUYEN_IVA: 'si' }).variables).toEqual(['SIIGO_PRECIOS_INCLUYEN_IVA'])
+  })
+
+  it.each(['SALEOR_API_URL', 'SALEOR_APP_TOKEN'])('activa sin %s: aborta nombrándola, sin citar valores', (nombre) => {
+    const env: NodeJS.ProcessEnv = { ...COMPLETA }
+    delete env[nombre]
+    const e = errorDe(env)
+    expect(e.variables).toEqual([nombre])
+    expect(e.message).not.toContain(TOKEN_APP)
+    expect(e.message).not.toContain(SECRETO)
+  })
+
+  it('apagada arranca aunque falten SALEOR_API_URL y SALEOR_APP_TOKEN', () => {
+    expect(cargarConfig({ FACTURACION_ACTIVA: 'false' })).toEqual({ activa: false })
   })
 
   it('respeta SIIGO_API_URL y le quita la barra final', () => {

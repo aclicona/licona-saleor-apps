@@ -141,6 +141,13 @@ async function leerJson(respuesta: Response): Promise<unknown> {
   }
 }
 
+/** Respuesta con el cuerpo ya leído (o `undefined` si no era JSON o venció el tope). */
+interface Recibido {
+  respuesta: Response
+  datos: unknown
+  cuerpoVencido: boolean
+}
+
 export function crearClienteSiigo(credenciales: CredencialesSiigo, opciones: OpcionesClienteSiigo = {}): ClienteSiigo {
   const hacerFetch = opciones.fetch ?? globalThis.fetch
   const timeoutMs = opciones.timeoutMs ?? TIMEOUT_SIIGO_MS
@@ -150,12 +157,20 @@ export function crearClienteSiigo(credenciales: CredencialesSiigo, opciones: Opc
   let token: { valor: string; venceEn: number } | null = null
   let autenticando: Promise<string> | null = null
 
-  /** `fetch` con tope; propaga el error crudo para que cada operación lo clasifique. */
-  async function pedir(ruta: string, init: RequestInit): Promise<Response> {
+  /**
+   * `fetch` con tope que cubre TAMBIÉN la lectura del cuerpo: un servidor que manda
+   * las cabeceras y nunca termina el cuerpo no puede colgar la emisión. Propaga el
+   * error crudo de `fetch` para que cada operación lo clasifique; `cuerpoVencido`
+   * dice si el tope venció leyendo el cuerpo (las cabeceras sí llegaron).
+   */
+  async function pedir(ruta: string, init: RequestInit): Promise<Recibido> {
     const controlador = new AbortController()
     const temporizador = setTimeout(() => controlador.abort(), timeoutMs)
     try {
-      return await hacerFetch(`${base}${ruta}`, { ...init, signal: controlador.signal })
+      const respuesta = await hacerFetch(`${base}${ruta}`, { ...init, signal: controlador.signal })
+      const datos = await leerJson(respuesta)
+      // Solo cuenta como vencido si el cuerpo NO se pudo leer (no un tope que vence justo después).
+      return { respuesta, datos, cuerpoVencido: datos === undefined && controlador.signal.aborted }
     } finally {
       clearTimeout(temporizador)
     }
@@ -163,9 +178,9 @@ export function crearClienteSiigo(credenciales: CredencialesSiigo, opciones: Opc
 
   /** `POST /auth`. Cualquier fallo es `no_creada`: sin token no sale ninguna factura. */
   async function autenticar(): Promise<string> {
-    let respuesta: Response
+    let recibido: Recibido
     try {
-      respuesta = await pedir('/auth', {
+      recibido = await pedir('/auth', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Partner-Id': credenciales.partnerId },
         body: JSON.stringify({ username: credenciales.username, access_key: credenciales.accessKey }),
@@ -174,7 +189,8 @@ export function crearClienteSiigo(credenciales: CredencialesSiigo, opciones: Opc
       const motivo = esAbort(err) ? 'timeout' : `red ${codigoDeRed(err) ?? 'desconocida'}`
       throw new ErrorSiigo('no_creada', 'auth', motivo)
     }
-    const cuerpo = await leerJson(respuesta)
+    const { respuesta, datos: cuerpo, cuerpoVencido } = recibido
+    if (cuerpoVencido) throw new ErrorSiigo('no_creada', 'auth', 'timeout leyendo la respuesta', respuesta.status)
     if (!respuesta.ok) {
       throw new ErrorSiigo('no_creada', 'auth', 'autenticación rechazada', respuesta.status, codigosDeSiigo(cuerpo))
     }
@@ -198,7 +214,7 @@ export function crearClienteSiigo(credenciales: CredencialesSiigo, opciones: Opc
     return autenticando
   }
 
-  async function postFactura(cuerpo: CuerpoFacturaSiigo, accessToken: string): Promise<Response> {
+  async function postFactura(cuerpo: CuerpoFacturaSiigo, accessToken: string): Promise<Recibido> {
     try {
       return await pedir('/v1/invoices', {
         method: 'POST',
@@ -220,15 +236,19 @@ export function crearClienteSiigo(credenciales: CredencialesSiigo, opciones: Opc
   }
 
   async function crearFactura(cuerpo: CuerpoFacturaSiigo): Promise<FacturaCreada> {
-    let respuesta = await postFactura(cuerpo, await tokenVigente())
-    if (respuesta.status === 401) {
+    let recibido = await postFactura(cuerpo, await tokenVigente())
+    if (recibido.respuesta.status === 401) {
       // 401 = Siigo no aceptó el token, no procesó la factura: renovar y repetir una vez.
-      respuesta = await postFactura(cuerpo, await tokenVigente(true))
+      recibido = await postFactura(cuerpo, await tokenVigente(true))
     }
-    const datos = await leerJson(respuesta)
+    const { respuesta, datos } = recibido
     const { status } = respuesta
 
     if (respuesta.ok) {
+      // 2xx cuyo cuerpo no terminó de llegar: la factura pudo crearse y no sabemos su id.
+      if (recibido.cuerpoVencido) {
+        throw new ErrorSiigo('ambiguo', 'crear_factura', 'timeout leyendo la respuesta tras enviar la factura', status)
+      }
       const id = (datos as { id?: unknown })?.id
       if (typeof id !== 'string' || id === '') {
         throw new ErrorSiigo('ambiguo', 'crear_factura', 'respuesta 2xx sin id legible', status)
@@ -242,6 +262,7 @@ export function crearClienteSiigo(credenciales: CredencialesSiigo, opciones: Opc
       }
     }
 
+    // No-2xx: el status manda aunque el cuerpo no terminara de llegar (sin códigos de Siigo).
     const codigos = codigosDeSiigo(datos)
     if (status === 401) throw new ErrorSiigo('no_creada', 'crear_factura', 'token rechazado tras renovarlo', status, codigos)
     if (status === 429) throw new ErrorSiigo('no_creada', 'crear_factura', 'límite de peticiones', status, codigos)

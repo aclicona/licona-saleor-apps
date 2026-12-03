@@ -7,7 +7,7 @@
  * de emitir se toma sobre una marca en el `privateMetadata` del pedido, clave
  * `facturacion.siigo`, con un JSON:
  *
- *   { estado, siigoId?, nombre?, intentoEn?, intentos, codigo? }
+ *   { estado, siigoId?, nombre?, intentoEn?, intentos, codigo?, nonce? }
  *
  * Esta función es PURA: decide a partir del valor crudo de la marca (string o
  * ausente). Leer y escribir la marca en Saleor: `orquestar-emision.ts` (parte 3).
@@ -37,6 +37,11 @@ export interface MarcaFacturacion {
    * Sin datos personales: solo códigos.
    */
   codigo?: string
+  /**
+   * Nonce único de la marca `en_curso`: la relectura lo compara para distinguir a
+   * dos escritores con el mismo reloj y el mismo nº de intento. Opcional (marcas viejas).
+   */
+  nonce?: string
 }
 
 export type MotivoNoEmitir =
@@ -77,7 +82,8 @@ export function leerMarca(cruda: string | null | undefined): LecturaMarca {
     !esTextoOpcional(d.siigoId) ||
     !esTextoOpcional(d.nombre) ||
     !esTextoOpcional(d.intentoEn) ||
-    !esTextoOpcional(d.codigo)
+    !esTextoOpcional(d.codigo) ||
+    !esTextoOpcional(d.nonce)
   ) {
     return { tipo: 'ilegible' }
   }
@@ -90,6 +96,7 @@ export function leerMarca(cruda: string | null | undefined): LecturaMarca {
       ...(d.nombre !== undefined ? { nombre: d.nombre } : {}),
       ...(d.intentoEn !== undefined ? { intentoEn: d.intentoEn } : {}),
       ...(d.codigo !== undefined ? { codigo: d.codigo } : {}),
+      ...(d.nonce !== undefined ? { nonce: d.nonce } : {}),
     },
   }
 }

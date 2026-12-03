@@ -26,7 +26,8 @@ function clientesDesdeEntorno(siigo: ConfigSiigo): ClientesEmision {
  * Webhook asíncrono ORDER_FULLY_PAID (B-440).
  *
  * Verifica la firma de Saleor (JWS/RS256 contra el JWKS, como envios y wompi; NO
- * HMAC). Firma inválida → 401 (Saleor reintenta; un 401 persistente es para investigar).
+ * HMAC). Firma inválida → 401. Saleor NO reintenta 3xx/4xx: un 401 deja esa entrega
+ * perdida (queda en el log como aviso, para investigar); solo los 5xx y los timeouts se reintentan.
  *
  * Apagada (`FACTURACION_ACTIVA` distinto del literal `true`): 200 «apagada» sin
  * tocar Saleor ni Siigo. Activa (parte 3, B-2815): emite con

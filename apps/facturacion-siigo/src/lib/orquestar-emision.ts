@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import type { ConfigSiigo } from '../config.js'
 import { ErrorDeMapeo, mapearFactura, type CuerpoFacturaSiigo } from '../providers/siigo/mapear-factura.js'
 import { ErrorSiigo, type ClienteSiigo, type FacturaCreada } from '../providers/siigo/cliente.js'
@@ -13,8 +14,9 @@ import { ErrorSaleor, type ClienteSaleor } from './saleor-client.js'
  *
  *  1. Leer pedido + marca `facturacion.siigo` → `decidirEmision`. Solo emite sin
  *     marca o con `pendiente`.
- *  2. Escribir `en_curso` (intentoEn + intentos) y RELEER: si la marca releída no
- *     es exactamente la escrita, no se emite.
+ *  2. Escribir `en_curso` (intentoEn + intentos + `nonce` único) y RELEER: si la
+ *     marca releída no es exactamente la escrita (nonce incluido), no se emite. El
+ *     nonce distingue a dos escritores con el mismo reloj y el mismo nº de intento.
  *  3. `mapearFactura`; si falla → `error` con el código del mapeo, 200.
  *  4. `crearFactura` → `emitida` (200) | `no_creada` → `pendiente` + 503 (Saleor
  *     reintenta) | `validacion` → `error` (200) | `ambiguo` → `revision_humana`
@@ -32,11 +34,19 @@ import { ErrorSaleor, type ClienteSaleor } from './saleor-client.js'
  *    loguea (con el id de Siigo si lo hay) y se responde 200 salvo en `no_creada`
  *    (503, nada emitido). `en_curso` queda y bloquea cualquier reemisión.
  *
+ * Webhook concurrente del mismo pedido (candado ocupado) → 503, NO 200: Saleor
+ * espera ~18 s la respuesta y reintenta a los 10/20/40 s; si un reintento llega
+ * mientras la primera entrega sigue viva y se le responde 200, Saleor deja de
+ * reintentar, y si la primera acaba en `no_creada` (marca `pendiente`) nadie
+ * volvería a intentarlo: pedido pagado sin factura. Con 503 el siguiente reintento
+ * encuentra emitida/pendiente/en_curso y se comporta bien.
+ *
  * ⚠️ UNA SOLA RÉPLICA. Saleor no tiene compare-and-set sobre metadata: la
- * relectura detecta a otro escritor solo si escribió entre nuestra escritura y
- * nuestra lectura, no lo impide. El candado en memoria por id de pedido cierra la
- * carrera dentro de este proceso; con dos réplicas dos webhooks simultáneos del
- * mismo pedido podrían facturar dos veces. No escalar este servicio horizontalmente.
+ * relectura (con nonce) detecta a otro escritor solo si escribió entre nuestra
+ * escritura y nuestra lectura, no lo impide. El candado en memoria por id de pedido
+ * cierra la carrera dentro de este proceso; con dos réplicas (el solapamiento de
+ * deploys de Railway cuenta) dos webhooks simultáneos del mismo pedido podrían
+ * facturar dos veces. No escalar este servicio horizontalmente.
  */
 
 /** Mínimo que el orquestador necesita del logger (pino / request.log lo cumplen). */
@@ -52,6 +62,8 @@ export interface DependenciasEmision {
   config: ConfigSiigo
   /** Reloj inyectable: fecha de la factura y `intentoEn`. */
   ahora?: () => Date
+  /** Generador del nonce de `en_curso` (por defecto `crypto.randomUUID`). */
+  nonce?: () => string
 }
 
 export type EstadoRespuesta =
@@ -77,6 +89,9 @@ type MotivoOmision = MotivoNoEmitir | 'pedido_no_encontrado' | 'marca_cambio_al_
 
 const INTENTOS_MARCA_FINAL = 2
 
+/** Saleor entrega un webhook asíncrono 1 vez + 5 reintentos; a partir de aquí nadie reintenta. */
+export const INTENTOS_SALEOR = 6
+
 function respuesta(status: 200 | 503, facturacion: EstadoRespuesta, motivo?: string): ResultadoEmision {
   return { status, cuerpo: motivo ? { facturacion, motivo } : { facturacion } }
 }
@@ -101,6 +116,7 @@ function conEnvioDian(cuerpo: CuerpoFacturaSiigo, enviarDian: boolean): CuerpoFa
 export function crearOrquestadorEmision(deps: DependenciasEmision): OrquestadorEmision {
   const { saleor, siigo, config } = deps
   const ahora = deps.ahora ?? (() => new Date())
+  const nuevoNonce = deps.nonce ?? randomUUID
   /** Pedidos con una emisión en vuelo en ESTE proceso (ver «una sola réplica»). */
   const enVuelo = new Set<string>()
 
@@ -138,7 +154,10 @@ export function crearOrquestadorEmision(deps: DependenciasEmision): OrquestadorE
     // 2. Marca en_curso y relectura.
     const instante = ahora()
     const intentos = (decision.marca?.intentos ?? 0) + 1
-    const enCurso: MarcaFacturacion = { estado: 'en_curso', intentoEn: instante.toISOString(), intentos }
+    // `base` es lo común a todas las marcas de este intento; el nonce solo va en
+    // `en_curso` (sirve para la relectura, no para las marcas finales).
+    const base: MarcaFacturacion = { estado: 'en_curso', intentoEn: instante.toISOString(), intentos }
+    const enCurso: MarcaFacturacion = { ...base, nonce: nuevoNonce() }
     try {
       await saleor.escribirMarca(orderId, enCurso)
     } catch (err) {
@@ -151,7 +170,7 @@ export function crearOrquestadorEmision(deps: DependenciasEmision): OrquestadorE
       releido = await saleor.leerPedido(orderId)
     } catch (err) {
       log.error({ paso: 'releer', ...camposErrorSaleor(err) }, 'Fallo releyendo el pedido: se devuelve a pendiente y se pide reintento (Siigo no se llamó)')
-      await escribirFinal(orderId, { estado: 'pendiente', intentoEn: enCurso.intentoEn, intentos }, log)
+      await escribirFinal(orderId, { ...base, estado: 'pendiente' }, log)
       return respuesta(503, 'fallo_saleor', 'releer')
     }
     if (!releido || releido.marcaCruda !== JSON.stringify(enCurso)) {
@@ -165,7 +184,7 @@ export function crearOrquestadorEmision(deps: DependenciasEmision): OrquestadorE
     } catch (err) {
       const codigo = err instanceof ErrorDeMapeo ? `mapeo:${err.codigo}` : 'mapeo:inesperado'
       log.warn({ codigo, detalle: err instanceof ErrorDeMapeo ? err.detalle : undefined }, 'Pedido no facturable: queda en error (no se reintenta)')
-      await escribirFinal(orderId, { ...enCurso, estado: 'error', codigo }, log)
+      await escribirFinal(orderId, { ...base, estado: 'error', codigo }, log)
       return respuesta(200, 'error', codigo)
     }
 
@@ -174,13 +193,13 @@ export function crearOrquestadorEmision(deps: DependenciasEmision): OrquestadorE
     try {
       factura = await siigo.crearFactura(cuerpo)
     } catch (err) {
-      return await resolverFalloSiigo(orderId, enCurso, err, log)
+      return await resolverFalloSiigo(orderId, base, err, log)
     }
     const emitida: MarcaFacturacion = {
       estado: 'emitida',
       siigoId: factura.id,
       ...(factura.nombre ? { nombre: factura.nombre } : {}),
-      intentoEn: enCurso.intentoEn,
+      intentoEn: base.intentoEn,
       intentos,
     }
     log.info({ siigoId: factura.id, numero: factura.numero, intentos, enviarDian: config.enviarDian }, 'Factura emitida en Siigo')
@@ -191,7 +210,7 @@ export function crearOrquestadorEmision(deps: DependenciasEmision): OrquestadorE
 
   async function resolverFalloSiigo(
     orderId: string,
-    enCurso: MarcaFacturacion,
+    base: MarcaFacturacion,
     err: unknown,
     log: LoggerEmision,
   ): Promise<ResultadoEmision> {
@@ -200,17 +219,23 @@ export function crearOrquestadorEmision(deps: DependenciasEmision): OrquestadorE
     const codigo = codigoSiigo(error)
     const campos = { clase: error.clase, status: error.status, codigos: error.codigos, motivo: error.motivo }
     if (error.clase === 'no_creada') {
-      log.warn(campos, 'Siigo no creó la factura: queda pendiente y se pide reintento')
-      await escribirFinal(orderId, { ...enCurso, estado: 'pendiente', codigo }, log)
+      log.warn(campos, 'Siigo no creó la factura: queda pendiente; 503 para que Saleor la reentregue (máx. 5 reintentos)')
+      await escribirFinal(orderId, { ...base, estado: 'pendiente', codigo }, log)
+      if (base.intentos >= INTENTOS_SALEOR) {
+        log.error(
+          { orderId, intentos: base.intentos, codigo },
+          'Reintentos agotados: el pedido queda pendiente y Saleor no volverá a entregarlo; requiere relanzar la emisión a mano',
+        )
+      }
       return respuesta(503, 'pendiente', codigo)
     }
     if (error.clase === 'validacion') {
       log.warn(campos, 'Siigo rechazó la factura: queda en error (no se reintenta)')
-      await escribirFinal(orderId, { ...enCurso, estado: 'error', codigo }, log)
+      await escribirFinal(orderId, { ...base, estado: 'error', codigo }, log)
       return respuesta(200, 'error', codigo)
     }
     log.error(campos, 'Resultado ambiguo en Siigo: revisión humana, NUNCA reintento automático')
-    await escribirFinal(orderId, { ...enCurso, estado: 'revision_humana', codigo }, log)
+    await escribirFinal(orderId, { ...base, estado: 'revision_humana', codigo }, log)
     return respuesta(200, 'revision_humana', codigo)
   }
 
@@ -228,6 +253,12 @@ export function crearOrquestadorEmision(deps: DependenciasEmision): OrquestadorE
 }
 
 function omitir(log: LoggerEmision, motivo: MotivoOmision, estadoMarca?: string): ResultadoEmision {
-  log.info({ motivo, estadoMarca }, 'No se emite factura')
-  return respuesta(200, motivo === 'webhook_concurrente' ? 'en_curso' : 'omitida', motivo)
+  if (motivo === 'webhook_concurrente') {
+    log.warn({ motivo }, 'Otra entrega del mismo pedido sigue en vuelo: 503 para que Saleor reintente más tarde')
+    return respuesta(503, 'en_curso', motivo)
+  }
+  // Solo `ya_emitida` es el camino normal; cualquier otro motivo merece atención.
+  if (motivo === 'ya_emitida') log.info({ motivo, estadoMarca }, 'No se emite factura: ya emitida')
+  else log.warn({ motivo, estadoMarca }, 'No se emite factura')
+  return respuesta(200, 'omitida', motivo)
 }

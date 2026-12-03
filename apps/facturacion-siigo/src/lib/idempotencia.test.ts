@@ -41,6 +41,12 @@ describe('decidirEmision — tabla completa', () => {
     expect(decidirEmision(marca(completa))).toEqual({ emitir: false, motivo: 'ya_emitida', marca: completa })
   })
 
+  it('en_curso conserva el nonce; sin nonce (marca vieja) sigue siendo válida', () => {
+    const conNonce = { estado: 'en_curso', intentos: 1, nonce: 'n-1' }
+    expect(leerMarca(marca(conNonce))).toEqual({ tipo: 'valida', marca: conNonce })
+    expect(leerMarca(marca({ estado: 'en_curso', intentos: 1 }))).toEqual({ tipo: 'valida', marca: { estado: 'en_curso', intentos: 1 } })
+  })
+
   it('error conserva el código del fallo (parte 3)', () => {
     const conCodigo = { estado: 'error', intentos: 1, codigo: 'mapeo:sku_ausente' }
     expect(decidirEmision(marca(conCodigo))).toEqual({ emitir: false, motivo: 'error_previo', marca: conCodigo })
@@ -63,6 +69,7 @@ describe('decidirEmision — tabla completa', () => {
     ['nombre no textual', marca({ estado: 'pendiente', intentos: 0, nombre: {} })],
     ['intentoEn no textual', marca({ estado: 'pendiente', intentos: 0, intentoEn: 1 })],
     ['codigo no textual', marca({ estado: 'error', intentos: 1, codigo: 7 })],
+    ['nonce no textual', marca({ estado: 'en_curso', intentos: 1, nonce: 7 })],
   ])('marca ilegible (%s) → revision_humana, NUNCA emitir', (_t, cruda) => {
     expect(decidirEmision(cruda)).toEqual({
       emitir: false,
