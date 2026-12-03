@@ -47,6 +47,7 @@ describe('manifiesto de mercadopago', () => {
   const REEMBOLSO = EVENTOS.indexOf('TRANSACTION_REFUND_REQUESTED')
   const ANULACION = EVENTOS.indexOf('TRANSACTION_CANCELATION_REQUESTED')
   const CON_MONEDA = [PROCESO, REEMBOLSO, ANULACION]
+  const CON_CLAVE = [REEMBOLSO, ANULACION]
 
   it('las subscriptions son literalmente las de wompi salvo inicio, proceso, reembolso y anulación (contrato ya probado contra el fork)', () => {
     expect(queriesWompi).toHaveLength(6)
@@ -56,10 +57,21 @@ describe('manifiesto de mercadopago', () => {
 
   // L-2 (parte 3): el éxito del proceso exige COP. Parte 5 (B-2822): el reembolso parcial envía el importe en pesos
   // y exige COP; la anulación la pide por simetría (mismo `action`).
-  it.each(CON_MONEDA.map((i) => [EVENTOS[i]!, i] as const))('la de %s es la de wompi más action.currency', (_evento, i) => {
+  // H1 (revisión de seguridad de la parte 5): reembolso y anulación piden además el `idempotencyKey` del evento,
+  // que se repite en los reintentos de entrega de Saleor; sin él un reintento reembolsaría dos veces.
+  it.each(CON_MONEDA.map((i) => [EVENTOS[i]!, i] as const))('la de %s es la de wompi más action.currency (y la clave si aplica)', (_evento, i) => {
     const q = m.webhooks[i]!.query
     expect(q).toContain('action { amount currency }')
-    expect(q.replace('action { amount currency }', 'action { amount }')).toBe(queriesWompi[i])
+    const sinClave = CON_CLAVE.includes(i) ? q.replace('\n      idempotencyKey', '') : q
+    expect(sinClave.replace('action { amount currency }', 'action { amount }')).toBe(queriesWompi[i])
+  })
+
+  it.each(CON_CLAVE.map((i) => [EVENTOS[i]!, i] as const))('la de %s pide idempotencyKey en el evento', (_evento, i) => {
+    expect(m.webhooks[i]!.query).toMatch(/\n {6}idempotencyKey\n {4}\}/)
+  })
+
+  it('exige Saleor 3.23 (idempotencyKey se añadió en 3.23)', () => {
+    expect(m.requiredSaleorVersion).toBe('>=3.23.0')
   })
 
   it('la de inicio es la de wompi más lo que lee la guardia de segundo cobro (B-2820)', () => {

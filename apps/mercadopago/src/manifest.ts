@@ -124,6 +124,7 @@ export function construirManifiesto(APP_URL: string) {
     ... on TransactionRefundRequested {
       transaction { id pspReference }
       action { amount currency }
+      idempotencyKey
     }
   }
 }`,
@@ -138,12 +139,14 @@ export function construirManifiesto(APP_URL: string) {
     ... on TransactionCancelationRequested {
       transaction { id pspReference }
       action { amount currency }
+      idempotencyKey
     }
   }
 }`,
       },
     ],
     extensions: [],
-    requiredSaleorVersion: '>=3.22.0',
+    // 3.23: `idempotencyKey` de los eventos de reembolso y anulación (revisión de seguridad H1, B-2822).
+    requiredSaleorVersion: '>=3.23.0',
   }
 }

@@ -18,4 +18,5 @@ export type ClienteMercadoPago = Pick<
   | 'reembolsar'
   | 'cancelar'
   | 'listarReembolsos'
+  | 'vencerPreferencia'
 >

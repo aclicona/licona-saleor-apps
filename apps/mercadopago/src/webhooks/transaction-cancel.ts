@@ -1,9 +1,11 @@
 import type { ConfigPagos } from '../config.js'
+import { claveDeSaleor } from '../lib/clave-idempotencia.js'
 import { referenciaParaMercadoPago } from '../lib/referencia.js'
 import {
   MENSAJE_ANULACION_COBRADO,
   MENSAJE_ANULACION_FALLIDA,
   MENSAJE_ANULACION_SIN_PENDIENTE,
+  MENSAJE_SIN_CLAVE_IDEMPOTENCIA,
   importeDelEvento,
   respuestaFallo,
 } from '../lib/respuestas.js'
@@ -16,8 +18,11 @@ import { crearManejadorFirmado, type ContextoFirmado } from './manejador-firmado
 /** Únicos estados que se anulan (ruling de Fable sobre la contradicción de la doc; `docs/mercadopago-estados.md`). */
 const ANULABLES: ReadonlySet<string> = new Set(['pending', 'in_process'])
 
+/** `pspReference` con forma de id de preferencia (no un id numérico de pago): `<collector>-<uuid>` en la práctica. */
+const PSP_PREFERENCIA = /^(?!\d+$)[A-Za-z0-9_-]{1,128}$/
+
 export interface DependenciasAnulacion {
-  mercadopago: Pick<ClienteMercadoPago, 'buscarPagosPorReferencia' | 'cancelar'>
+  mercadopago: Pick<ClienteMercadoPago, 'buscarPagosPorReferencia' | 'cancelar' | 'vencerPreferencia'>
 }
 
 function prop(o: unknown, clave: string): unknown {
@@ -44,15 +49,25 @@ function resumenError(err: unknown): Record<string, unknown> {
  * | búsqueda o algún PUT fallan, o MP no lo deja en `cancelled` | `CANCEL_FAILURE` «verifique y reintente» |
  *
  * `CANCEL_FAILURE` ante lo desconocido (a diferencia del reembolso): no mueve dinero ni invita a cobrar dos veces; el
- * pago sigue pendiente en MP y el operador puede reintentar. `X-Idempotency-Key` = `cancelacion-<id del pago>`:
- * anular es idempotente por naturaleza ([NV] que MP la respete aquí).
+ * pago sigue pendiente en MP y el operador puede reintentar.
  *
- * Riesgo conocido: anular el pago no vence la preferencia; mientras siga vigente (≈30 min desde el inicio) el
- * comprador podría pagarla otra vez, y la notificación lo reportaría como cobro.
+ * Idempotencia (revisión de seguridad, H1): las claves derivan del `idempotencyKey` del evento de Saleor, que se
+ * repite en los reintentos de entrega y cambia en cada petición nueva; sin clave válida no se llama a MP.
+ *
+ * Antes de anular se VENCE la preferencia (`PUT /checkout/preferences/{psp}`, `expiration_date_to` = ahora; revisión
+ * de seguridad, M1): si sigue vigente, el comprador podría pagarla después de la anulación. Si no se puede vencer
+ * (psp sin forma de preferencia o MP falla), `CANCEL_FAILURE` sin anular nada. [NV] que una preferencia vencida deje
+ * de admitir pagos ya iniciados; por eso la conciliación y la notificación marcan revisión humana si aparece un
+ * cobro aprobado sobre una transacción anulada.
  */
 export async function anularPago({ cuerpo, log, plazo }: ContextoFirmado, deps: DependenciasAnulacion) {
   const amount = importeDelEvento(cuerpo)
   const fallo = (message: string) => ({ result: 'CANCEL_FAILURE', ...(amount === undefined ? {} : { amount }), message })
+  const claveSaleor = claveDeSaleor(cuerpo)
+  if (claveSaleor === undefined) {
+    log.error({}, 'Evento de anulación sin idempotencyKey válida: no se pide nada a Mercado Pago')
+    return fallo(MENSAJE_SIN_CLAVE_IDEMPOTENCIA)
+  }
 
   let referencia: string
   try {
@@ -79,11 +94,23 @@ export async function anularPago({ cuerpo, log, plazo }: ContextoFirmado, deps: 
     return fallo(MENSAJE_ANULACION_SIN_PENDIENTE)
   }
 
+  const psp = prop(prop(cuerpo, 'transaction'), 'pspReference')
+  if (typeof psp !== 'string' || !PSP_PREFERENCIA.test(psp)) {
+    log.error({ revisionHumana: true }, 'pspReference sin forma de preferencia: no se puede vencer; no se anula')
+    return fallo(MENSAJE_ANULACION_FALLIDA)
+  }
+  try {
+    await deps.mercadopago.vencerPreferencia(psp, { ahora: new Date(), claveIdempotencia: `vencer-${claveSaleor}` }, plazo.signal)
+  } catch (err) {
+    log.error({ ...resumenError(err), abortado: plazo.signal.aborted }, 'No se pudo vencer la preferencia: CANCEL_FAILURE sin anular')
+    return fallo(MENSAJE_ANULACION_FALLIDA)
+  }
+
   const anulados: string[] = []
   for (const p of anulables) {
     const id = String(p.id)
     try {
-      const r = await deps.mercadopago.cancelar(id, { claveIdempotencia: `cancelacion-${id}` }, plazo.signal)
+      const r = await deps.mercadopago.cancelar(id, { claveIdempotencia: `cancelacion-${claveSaleor}-${id}` }, plazo.signal)
       if (r.status === 'cancelled') anulados.push(id)
       else log.warn({ pagoMercadoPago: id, estado: estadoParaLog(r.status) }, 'Mercado Pago no dejó el pago en cancelled')
     } catch (err) {

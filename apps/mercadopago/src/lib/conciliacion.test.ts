@@ -7,7 +7,9 @@ import {
   MENSAJE_PREFERENCIA_VENCIDA,
   MENSAJE_REEMBOLSO_NO_REGISTRADO,
   conciliarMercadoPago,
+  nuevaMemoriaConciliacion,
   type DependenciasConciliacion,
+  type MemoriaConciliacion,
 } from './conciliacion.js'
 import { referenciaParaMercadoPago } from './referencia.js'
 import type { EventoConFecha, ListadoConciliacion, TransaccionConciliable } from './saleor-client.js'
@@ -56,6 +58,8 @@ interface Escenario {
   pagos?: (ref: string) => unknown[] | Promise<unknown[]>
   reembolsos?: (idPago: string) => unknown[] | Promise<unknown[]>
   reporte?: () => Promise<{ alreadyProcessed: boolean; errors: Array<{ field: string | null; message: string | null; code: string }> }>
+  memoria?: MemoriaConciliacion
+  ahora?: () => Date
 }
 
 function montar(e: Escenario = {}) {
@@ -72,7 +76,7 @@ function montar(e: Escenario = {}) {
     listarReembolsos: vi.fn((id: string) => Promise.resolve((e.reembolsos ?? (() => []))(id))),
   }
   const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), fatal: vi.fn() }
-  const deps = { saleor, mercadopago, ahora: () => AHORA, log } as unknown as DependenciasConciliacion
+  const deps = { saleor, mercadopago, ahora: e.ahora ?? (() => AHORA), log, ...(e.memoria ? { memoria: e.memoria } : {}) } as unknown as DependenciasConciliacion
   return { deps, saleor, mercadopago, log, correr: () => conciliarMercadoPago(deps) }
 }
 
@@ -196,6 +200,82 @@ describe('cobros: transacciones abiertas (CHARGE_ACTION_REQUIRED sin resultado f
     expect(r.cobros).toMatchObject({ revisionHumana: 1 })
   })
 
+  it('M1: pago aprobado sobre una transacción ANULADA (CANCEL_SUCCESS) → se reporta pero con log.fatal de revisión humana, nunca en silencio', async () => {
+    const anulada = abierta({ events: [ev('CHARGE_REQUEST', { pspReference: null }), ev('CHARGE_ACTION_REQUIRED'), ev('CANCEL_SUCCESS', { pspReference: '555' })] })
+    const m = montar({ abiertas: [anulada], pagos: () => [pago(555, 'approved')] })
+    await m.correr()
+    expect(m.saleor.reportarEvento).toHaveBeenCalledWith(expect.objectContaining({ type: 'CHARGE_SUCCESS', pspReference: '555' }))
+    expect(m.log.fatal).toHaveBeenCalledWith(expect.objectContaining({ revisionHumana: true, pagoMercadoPago: 555 }), expect.stringMatching(/anulada/))
+  })
+
+  it('M1: sin CANCEL_SUCCESS el aprobado recuperado no levanta log.fatal', async () => {
+    const m = montar({ abiertas: [abierta()], pagos: () => [pago(555, 'approved')] })
+    await m.correr()
+    expect(m.log.fatal).not.toHaveBeenCalled()
+  })
+
+  it('L3: id de transacción del que no se deriva la referencia → log.warn y no se consulta', async () => {
+    const m = montar({ abiertas: [abierta({ id: 'no-es-un-id' })] })
+    await m.correr()
+    expect(m.mercadopago.buscarPagosPorReferencia).not.toHaveBeenCalled()
+    expect(m.log.warn).toHaveBeenCalledWith({ transactionId: 'no-es-un-id' }, expect.stringMatching(/referencia/))
+  })
+
+  it('M3: las preferencias aún vigentes no gastan consulta ni turno', async () => {
+    const reciente = hace(60_000)
+    const vigentes = Array.from({ length: MAX_POR_CORRIDA + 5 }, (_v, i) =>
+      abierta({ id: txId(i + 100), createdAt: reciente, events: [ev('CHARGE_REQUEST', { pspReference: null, createdAt: reciente }), ev('CHARGE_ACTION_REQUIRED', { createdAt: reciente })] }),
+    )
+    const m = montar({ abiertas: [...vigentes, abierta()] })
+    const r = await m.correr()
+    expect(m.mercadopago.buscarPagosPorReferencia).toHaveBeenCalledTimes(1)
+    expect(m.mercadopago.buscarPagosPorReferencia).toHaveBeenCalledWith(REF)
+    expect(r.cobros).toMatchObject({ vigentes: MAX_POR_CORRIDA + 5, candidatas: 1, cerradas: 1 })
+  })
+
+  it('M3: sin memoria va de la más vieja a la más nueva (Saleor lista de la más nueva a la más vieja)', async () => {
+    const n = MAX_POR_CORRIDA + 3
+    // i = 0 es la más nueva; i = n - 1, la más vieja.
+    const muchas = Array.from({ length: n }, (_v, i) => {
+      const t = hace(VENCIDA + i * 60_000)
+      return abierta({ id: txId(i + 10), createdAt: t, events: [ev('CHARGE_REQUEST', { pspReference: null, createdAt: t }), ev('CHARGE_ACTION_REQUIRED', { createdAt: t })] })
+    })
+    const m = montar({ abiertas: muchas })
+    await m.correr()
+    const consultadas = m.mercadopago.buscarPagosPorReferencia.mock.calls.map((c) => c[0])
+    expect(consultadas[0]).toBe(referenciaParaMercadoPago(txId(n - 1 + 10)))
+    expect(consultadas).not.toContain(referenciaParaMercadoPago(txId(10)))
+  })
+
+  it('M3: con memoria, la corrida siguiente atiende primero las que quedaron sin turno', async () => {
+    const n = MAX_POR_CORRIDA + 3
+    const muchas = Array.from({ length: n }, (_v, i) => {
+      const t = hace(VENCIDA + i * 60_000)
+      return abierta({ id: txId(i + 10), createdAt: t, events: [ev('CHARGE_REQUEST', { pspReference: null, createdAt: t }), ev('CHARGE_ACTION_REQUIRED', { createdAt: t })] })
+    })
+    const memoria = nuevaMemoriaConciliacion()
+    // Pagos en curso: nada se cierra, las mismas siguen abiertas en la segunda corrida.
+    const primera = montar({ abiertas: muchas, memoria, pagos: () => [pago(1, 'pending')] })
+    await primera.correr()
+    const sinTurno = muchas.map((t) => referenciaParaMercadoPago(t.id)).filter((ref) => !primera.mercadopago.buscarPagosPorReferencia.mock.calls.some((c) => c[0] === ref))
+    expect(sinTurno).toHaveLength(3)
+    const segunda = montar({ abiertas: muchas, memoria, pagos: () => [pago(1, 'pending')], ahora: () => new Date(AHORA.getTime() + 15 * 60_000) })
+    await segunda.correr()
+    expect(segunda.mercadopago.buscarPagosPorReferencia.mock.calls.slice(0, 3).map((c) => c[0]).sort()).toEqual([...sinTurno].sort())
+  })
+
+  it('M3: el mismo aviso de revisión humana no se repite como error en cada corrida (baja a warn con repetido)', async () => {
+    const ambigua = abierta({ events: [ev('CHARGE_REQUEST', { pspReference: null }), ev('CHARGE_REQUEST', { pspReference: null, amount: 9000 }), ev('CHARGE_ACTION_REQUIRED')] })
+    const memoria = nuevaMemoriaConciliacion()
+    const primera = montar({ abiertas: [ambigua], memoria })
+    await primera.correr()
+    expect(primera.log.error).toHaveBeenCalledWith(expect.objectContaining({ revisionHumana: true }), expect.any(String))
+    const segunda = montar({ abiertas: [ambigua], memoria })
+    await segunda.correr()
+    expect(segunda.log.error).not.toHaveBeenCalled()
+    expect(segunda.log.warn).toHaveBeenCalledWith(expect.objectContaining({ revisionHumana: true, repetido: true }), expect.any(String))
+  })
+
   it(`como mucho ${MAX_POR_CORRIDA} por corrida`, async () => {
     const muchas = Array.from({ length: MAX_POR_CORRIDA + 3 }, (_v, i) => abierta({ id: txId(i + 10) }))
     const m = montar({ abiertas: muchas })
@@ -315,6 +395,34 @@ describe('reembolsos pendientes (REFUND_REQUEST sin cierre)', () => {
     const r = await m.correr()
     expect(r.reembolsos).toMatchObject({ sinDecidir: 1, sinComprobar: 0 })
     expect(m.log.error).toHaveBeenCalledWith(expect.objectContaining({ revisionHumana: true }), expect.any(String))
+  })
+
+  it('M4: sin candidatos del importe pero con un reembolso desconocido de OTRO importe en la ventana → revisión humana, no «no registrado»', async () => {
+    const m = montar({
+      conReembolso: [conReembolso([COBRO, ev('REFUND_REQUEST', { pspReference: SIN_ID, amount: 5000, createdAt: SOLICITADO })])],
+      reembolsos: () => [reembolso(782, 'approved', { amount: 4999 })],
+    })
+    const r = await m.correr()
+    expect(m.saleor.reportarEvento).not.toHaveBeenCalled()
+    expect(r.reembolsos).toMatchObject({ sinDecidir: 1, cerradasFallo: 0 })
+  })
+
+  it('M4: un desconocido de otro importe SIN fecha legible también impide el «no registrado»', async () => {
+    const m = montar({
+      conReembolso: [conReembolso([COBRO, ev('REFUND_REQUEST', { pspReference: SIN_ID, amount: 5000, createdAt: SOLICITADO })])],
+      reembolsos: () => [reembolso(782, 'approved', { amount: 4999, date_created: undefined })],
+    })
+    const r = await m.correr()
+    expect(r.reembolsos).toMatchObject({ sinDecidir: 1, cerradasFallo: 0 })
+  })
+
+  it('M4: un desconocido de otro importe FUERA de la ventana no bloquea el «no registrado»', async () => {
+    const m = montar({
+      conReembolso: [conReembolso([COBRO, ev('REFUND_REQUEST', { pspReference: SIN_ID, amount: 5000, createdAt: SOLICITADO })])],
+      reembolsos: () => [reembolso(782, 'approved', { amount: 4999, date_created: hace(MARGEN_REEMBOLSO_MS + 3 * 60 * 60_000) })],
+    })
+    await m.correr()
+    expect(m.saleor.reportarEvento).toHaveBeenCalledWith(expect.objectContaining({ type: 'REFUND_FAILURE', message: MENSAJE_REEMBOLSO_NO_REGISTRADO }))
   })
 
   it('sin id: dos candidatos → revisión humana (nunca se adivina)', async () => {

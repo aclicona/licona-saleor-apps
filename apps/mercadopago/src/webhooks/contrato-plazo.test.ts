@@ -35,6 +35,8 @@ const CUERPO_COMPLETO = {
   transaction: { id: TX_ID, pspReference: '1234567890' },
   sourceObject: { id: Buffer.from('Checkout:1').toString('base64'), transactions: [] },
   action: { amount: 3000, currency: 'COP' },
+  // Reembolso y anulación exigen la clave de la acción (Saleor ≥ 3.23, revisión H1) antes de llamar a Mercado Pago.
+  idempotencyKey: '0b6f6f3c-6c2a-4a8e-9a3e-1f2e3d4c5b6a',
 }
 
 async function respuestaAlMs(ruta: string, firmaMs: number, body: unknown = { action: { amount: 3000 } }): Promise<number> {

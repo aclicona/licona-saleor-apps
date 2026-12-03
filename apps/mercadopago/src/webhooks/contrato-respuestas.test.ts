@@ -18,12 +18,6 @@ vi.mock('@licona/webhook-utils', async (importOriginal) => ({
   verifySaleorWebhook: vi.fn(),
 }))
 
-// La clave de idempotencia del reembolso (y la referencia sin id que la lleva) es un UUID por petición: fija aquí.
-vi.mock('node:crypto', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('node:crypto')>()),
-  randomUUID: () => '0b6f6f3c-6c2a-4a8e-9a3e-1f2e3d4c5b6a',
-}))
-
 import type { ConfigPagos } from '../config.js'
 import { referenciaParaMercadoPago } from '../lib/referencia.js'
 import { RUTAS_WEBHOOKS } from '../manifest.js'
@@ -56,8 +50,10 @@ const OTRA_VIVA = {
 }
 const PROCESO = { transaction: { id: TX_ID, pspReference: PREF.id }, action: { amount: 120_000, currency: 'COP' }, data: null }
 const ACCION = { transaction: { id: TX_ID, pspReference: '1234567890' }, action: { amount: 3000 } }
-const REEMBOLSO = { transaction: { id: TX_ID, pspReference: '1234567890' }, action: { amount: 120_000, currency: 'COP' } }
-const ANULACION = { transaction: { id: TX_ID, pspReference: PREF.id }, action: { amount: 120_000, currency: 'COP' } }
+// Clave de idempotencia de la acción (Saleor ≥ 3.23; revisión de seguridad H1): la referencia sin id del reembolso la lleva.
+const CLAVE_SALEOR = '0b6f6f3c-6c2a-4a8e-9a3e-1f2e3d4c5b6a'
+const REEMBOLSO = { transaction: { id: TX_ID, pspReference: '1234567890' }, action: { amount: 120_000, currency: 'COP' }, idempotencyKey: CLAVE_SALEOR }
+const ANULACION = { transaction: { id: TX_ID, pspReference: PREF.id }, action: { amount: 120_000, currency: 'COP' }, idempotencyKey: CLAVE_SALEOR }
 const pagoAprobado = (payment_type_id = 'credit_card') => ({ ...pago(1234567890, 'approved'), transaction_amount_refunded: 0, payment_type_id })
 
 const json = (cuerpo: unknown, status = 200) => new Response(JSON.stringify(cuerpo), { status, headers: { 'Content-Type': 'application/json' } })
@@ -71,11 +67,15 @@ const pago = (id: number, status: string, referencia = referenciaParaMercadoPago
 const busqueda = (...results: unknown[]) => json({ results, paging: { total: results.length } })
 
 /** Respuesta de Mercado Pago por tipo de petición; lo no preparado falla como error de red. */
-type Red = Partial<Record<'crear' | 'buscar' | 'preferencia' | 'pago' | 'reembolsar' | 'cancelar', () => Response>>
+type Red = Partial<Record<'crear' | 'buscar' | 'preferencia' | 'vencer' | 'pago' | 'reembolsar' | 'cancelar', () => Response>>
 
 function fetchDoble(red: Red): FetchFn {
   return (url, init) => {
     const u = String(url)
+    // Anulación (M1): vencer la preferencia es un PUT sobre ella.
+    if (init.method === 'PUT' && u.startsWith(`${URL_API_MERCADOPAGO}/checkout/preferences/`)) {
+      return red.vencer ? Promise.resolve(red.vencer()) : Promise.reject(new TypeError('fetch failed'))
+    }
     const r =
       init.method === 'POST' && u === `${URL_API_MERCADOPAGO}/checkout/preferences`
         ? red.crear
@@ -188,7 +188,7 @@ const CASOS: Caso[] = [
     caso: 'exito',
     ruta: RUTAS_WEBHOOKS.transactionCancel,
     body: ANULACION,
-    red: { buscar: () => busqueda(pago(1234567890, 'pending')), cancelar: () => json(pago(1234567890, 'cancelled')) },
+    red: { buscar: () => busqueda(pago(1234567890, 'pending')), vencer: () => json(PREF), cancelar: () => json(pago(1234567890, 'cancelled')) },
   },
   {
     evento: 'TRANSACTION_CANCELATION_REQUESTED',

@@ -220,6 +220,13 @@ async function reportarAprobado(
     )
   }
 
+  // Cobro aprobado sobre una transacción ya ANULADA (revisión de seguridad de la parte 5, M1): la anulación vence la
+  // preferencia, pero [NV] que MP rechace un pago ya iniciado. Se reporta igual (el dinero queda visible y reembolsable
+  // en Saleor) y una persona tiene que mirarlo: nunca en silencio.
+  if (eventos.some((e) => e.type === 'CANCEL_SUCCESS')) {
+    tlog.fatal({ importe: importeMp, revisionHumana: true }, 'Pago APROBADO sobre una transacción anulada: se reporta; hay que reembolsarlo')
+  }
+
   let resultado
   try {
     resultado = await saleor.reportarEvento(

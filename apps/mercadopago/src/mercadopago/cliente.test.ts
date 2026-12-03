@@ -469,3 +469,26 @@ describe('parte 5 (B-2822): medio del pago y reembolsos de un pago', () => {
     expect(fetchFn).not.toHaveBeenCalled()
   })
 })
+
+describe('MercadoPagoClient.vencerPreferencia — PUT /checkout/preferences/{id} (B-2822, M1)', () => {
+  it('envía expires y expiration_date_to = el instante dado (hora de Colombia) con idempotencia', async () => {
+    const { cliente, fetchFn } = clienteCon(json(PREFERENCIA_OK))
+    await cliente.vencerPreferencia(PREFERENCIA_OK.id, { ahora: new Date('2026-12-03T12:00:00.000Z'), claveIdempotencia: 'vencer-1' })
+    const { url, init, headers, cuerpo } = llamada(fetchFn)
+    expect(url).toBe(`${URL_API_MERCADOPAGO}/checkout/preferences/${PREFERENCIA_OK.id}`)
+    expect(init.method).toBe('PUT')
+    expect(headers.get('x-idempotency-key')).toBe('vencer-1')
+    expect(cuerpo).toEqual({ expires: true, expiration_date_to: '2026-12-03T07:00:00.000-05:00' })
+  })
+
+  it('id de preferencia inválido lanza sin red', async () => {
+    const { cliente, fetchFn } = clienteCon()
+    await expect(cliente.vencerPreferencia('a/b', { ahora: new Date(), claveIdempotencia: 'k' })).rejects.toThrow(TypeError)
+    expect(fetchFn).not.toHaveBeenCalled()
+  })
+
+  it('400 → MercadoPagoHttpError', async () => {
+    const { cliente } = clienteCon(json({ error: 'invalid_expiration_date_to' }, 400))
+    await expect(cliente.vencerPreferencia(PREFERENCIA_OK.id, { ahora: new Date(), claveIdempotencia: 'k' })).rejects.toThrow(MercadoPagoHttpError)
+  })
+})

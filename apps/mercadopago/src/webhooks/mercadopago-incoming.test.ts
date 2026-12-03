@@ -211,6 +211,15 @@ describe('pago aprobado', () => {
     expect(r.log.fatal).not.toHaveBeenCalled()
   })
 
+  it('M1 (revisión de la parte 5): aprobado sobre una transacción ANULADA → se reporta + revisión humana (fatal), nunca en silencio', async () => {
+    const ev = eventos()
+    ev.data.transaction.events.push({ type: 'CANCEL_SUCCESS', pspReference: '555', amount: { amount: 120000, currency: 'COP' } })
+    const r = await notificar({ ...aprobadoCompleto, saleorEventos: () => Promise.resolve(json(ev)) })
+    expect(r.status).toBe(200)
+    expect(r.mutaciones).toHaveLength(1)
+    expect(r.log.fatal).toHaveBeenCalledWith(expect.objectContaining({ revisionHumana: true }), expect.stringContaining('transacción anulada'))
+  })
+
   it('INCORRECT_DETAILS de Saleor → 200 + revisión humana (fatal)', async () => {
     const errores = [{ field: 'amount', message: 'x', code: CODIGO_IMPORTE_INCONSISTENTE }]
     const r = await notificar({ ...aprobadoCompleto, saleorReporte: () => Promise.resolve(json(reporte({ errors: errores }))) })

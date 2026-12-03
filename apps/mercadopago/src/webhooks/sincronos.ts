@@ -1,6 +1,6 @@
 import type { ConfigPagos } from '../config.js'
 import { RUTAS_WEBHOOKS } from '../manifest.js'
-import { conciliarMercadoPago, type LogConciliacion, type ResultadoConciliacion } from '../lib/conciliacion.js'
+import { conciliarMercadoPago, nuevaMemoriaConciliacion, type LogConciliacion, type ResultadoConciliacion } from '../lib/conciliacion.js'
 import { crearClienteSaleor, type ClienteSaleor, type FetchFn as FetchSaleor } from '../lib/saleor-client.js'
 import { MercadoPagoClient, type FetchFn } from '../mercadopago/cliente.js'
 import { crearManejadorNotificaciones } from './mercadopago-incoming.js'
@@ -88,11 +88,13 @@ export interface ConciliacionMercadoPago {
 export function conciliacionMercadoPago(config: ConfigPagos, opciones: OpcionesManejadores = {}): ConciliacionMercadoPago | undefined {
   const deps = dependenciasPago(config, opciones)
   if (!config.activa || !deps) return undefined
+  // Una memoria por proceso: turnos justos entre corridas y avisos de revisión humana sin repetir (M3).
+  const memoria = nuevaMemoriaConciliacion()
   return {
     registrada: () => saleorDesdeEntorno(opciones) !== null,
     conciliar: async (log) => {
       const saleor = saleorDesdeEntorno(opciones)
-      return saleor ? conciliarMercadoPago({ mercadopago: deps.mercadopago, saleor, ahora: deps.ahora, log }) : null
+      return saleor ? conciliarMercadoPago({ mercadopago: deps.mercadopago, saleor, ahora: deps.ahora, log, memoria }) : null
     },
   }
 }

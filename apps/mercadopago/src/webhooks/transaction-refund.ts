@@ -1,5 +1,5 @@
-import { randomUUID } from 'node:crypto'
 import type { ConfigPagos } from '../config.js'
+import { claveDeSaleor } from '../lib/clave-idempotencia.js'
 import { clasificarMedio, mensajeMedioNoReembolsable, type MedioConsultado } from '../lib/medio-reembolsable.js'
 import { ImporteInvalido, MONEDA_COP, pesosCopDesdeSaleor } from '../lib/money.js'
 import { referenciaReembolsoSinId } from '../lib/referencia-reembolso.js'
@@ -9,6 +9,7 @@ import {
   MENSAJE_MONEDA,
   MENSAJE_PAGO_AJENO,
   MENSAJE_PAGO_NO_REEMBOLSABLE,
+  MENSAJE_PAGO_SIN_VERIFICAR,
   MENSAJE_REEMBOLSO_EXCEDE,
   MENSAJE_REEMBOLSO_NO_APROBADO,
   MENSAJE_REEMBOLSO_RECHAZADO,
@@ -16,10 +17,12 @@ import {
   MENSAJE_REEMBOLSO_SIN_PAGO,
   MENSAJE_REEMBOLSO_SIN_TIEMPO,
   MENSAJE_REEMBOLSO_VARIOS_PAGOS,
+  MENSAJE_SIN_CLAVE_IDEMPOTENCIA,
   importeDelEvento,
   respuestaFallo,
 } from '../lib/respuestas.js'
 import { MercadoPagoHttpError, MercadoPagoSinRespuesta, esRechazoDefinitivo } from '../mercadopago/error.js'
+import { estadoParaLog } from '../mercadopago/estados.js'
 import type { ClienteMercadoPago, PagoMercadoPago } from '../mercadopago/tipos.js'
 import { crearManejadorApagado, type Manejador } from './manejador-apagado.js'
 import { crearManejadorFirmado, type ContextoFirmado } from './manejador-firmado.js'
@@ -89,13 +92,16 @@ async function identificarPago(ctx: ContextoFirmado, deps: DependenciasReembolso
   return { tipo: 'pago', idPago: String(pago.id), consulta: { tipo: 'pago', pago } }
 }
 
-/** Consulta previa del pago con tope propio. Es una ayuda: si falla, el reembolso se intenta igual (como wompi). */
+/**
+ * Consulta previa del pago con tope propio. Si falla, el handler falla CERRADO (`REFUND_FAILURE` «no se pudo verificar»,
+ * hallazgo M2 de la revisión): sin ella no se comprueba que el pago sea de esta transacción ni su saldo.
+ */
 async function consultarPago(deps: DependenciasReembolso, idPago: string, { log, plazo }: ContextoFirmado): Promise<Consulta> {
   try {
     const signal = AbortSignal.any([plazo.signal, AbortSignal.timeout(TOPE_CONSULTA_MS)])
     return { tipo: 'pago', pago: await deps.mercadopago.obtenerPago(idPago, signal) }
   } catch (err) {
-    log.warn(resumenError(err), 'No se pudo consultar el pago antes del reembolso; se intenta igual')
+    log.warn(resumenError(err), 'No se pudo consultar el pago antes del reembolso: no se pide nada a Mercado Pago')
     return { tipo: 'desconocido' }
   }
 }
@@ -122,8 +128,10 @@ async function consultarPago(deps: DependenciasReembolso, idPago: string, { log,
  * Total o parcial: sin `amount` (total) solo si la consulta previa confirma que el pedido es exactamente el importe del
  * pago y nada se ha reembolsado aún; en cualquier otro caso se envía `amount`, que vale para ambos.
  *
- * `X-Idempotency-Key`: un UUID por petición. Saleor no trae un id de la solicitud de reembolso y dos parciales del
- * mismo importe son legítimos: una clave derivada del importe los fundiría en uno.
+ * `X-Idempotency-Key` = `reembolso-<idempotencyKey del evento>` (Saleor ≥ 3.23; `lib/clave-idempotencia.ts`): los
+ * reintentos de entrega de Saleor traen la misma clave y no reembolsan dos veces; un reembolso pedido otra vez trae
+ * otra (dos parciales del mismo importe son legítimos). Sin clave válida → `REFUND_FAILURE` sin red (revisión H1).
+ * Si la consulta previa del pago falla → `REFUND_FAILURE` «no se pudo verificar» (revisión M2).
  */
 export async function reembolsarPago(ctx: ContextoFirmado, deps: DependenciasReembolso) {
   const { cuerpo, log, plazo } = ctx
@@ -139,6 +147,11 @@ export async function reembolsarPago(ctx: ContextoFirmado, deps: DependenciasRee
     message,
   })
 
+  const claveSaleor = claveDeSaleor(cuerpo)
+  if (claveSaleor === undefined) {
+    log.error({}, 'Evento de reembolso sin una idempotencyKey válida de Saleor: no se fabrica una clave (doble reembolso en reintentos)')
+    return fallo(MENSAJE_SIN_CLAVE_IDEMPOTENCIA)
+  }
   if (moneda !== MONEDA_COP) {
     log.error({ moneda: typeof moneda === 'string' ? moneda.slice(0, 8) : undefined }, 'Reembolso en una moneda distinta de COP')
     return fallo(MENSAJE_MONEDA)
@@ -156,37 +169,39 @@ export async function reembolsarPago(ctx: ContextoFirmado, deps: DependenciasRee
   const { idPago, consulta } = identificado
   const plog = log.child({ pagoMercadoPago: idPago })
 
-  let total = false
-  if (consulta.tipo === 'pago') {
-    const { pago } = consulta
-    const medio: MedioConsultado = clasificarMedio(pago)
-    plog.info({ estado: pago.status, medio: medio.medio ?? null }, 'Pago consultado antes del reembolso')
-    let referencia: string | undefined
-    try {
-      referencia = referenciaParaMercadoPago(String(transactionId))
-    } catch {
-      referencia = undefined
-    }
-    if (String(pago.id) !== idPago || referencia === undefined || pago.external_reference !== referencia) {
-      plog.error({ revisionHumana: true }, 'El pago del pspReference no es de esta transacción: no se reembolsa')
-      return fallo(MENSAJE_PAGO_AJENO)
-    }
-    if (pago.status !== 'approved') {
-      plog.warn({ estado: pago.status }, 'Pago no aprobado en Mercado Pago: no se pide el reembolso')
-      return fallo(MENSAJE_PAGO_NO_REEMBOLSABLE)
-    }
-    if (medio.veredicto === 'no_reembolsable') {
-      plog.warn({ medio: medio.medio, amount }, 'Medio sin reembolso por API: no se pide a Mercado Pago')
-      return fallo(mensajeMedioNoReembolsable(medio))
-    }
-    const cobrado = pago.transaction_amount
-    const reembolsado = pago.transaction_amount_refunded ?? 0
-    if (typeof cobrado === 'number' && pesos > cobrado - reembolsado) {
-      plog.warn({ amount, cobrado, reembolsado }, 'Reembolso mayor que el saldo reembolsable: no se pide')
-      return fallo(MENSAJE_REEMBOLSO_EXCEDE)
-    }
-    total = reembolsado === 0 && pesos === cobrado
+  if (consulta.tipo !== 'pago') return fallo(MENSAJE_PAGO_SIN_VERIFICAR)
+  const { pago } = consulta
+  const medio: MedioConsultado = clasificarMedio(pago)
+  plog.info({ estado: estadoParaLog(pago.status), medio: medio.medio ?? null }, 'Pago consultado antes del reembolso')
+  let referencia: string | undefined
+  try {
+    referencia = referenciaParaMercadoPago(String(transactionId))
+  } catch {
+    referencia = undefined
   }
+  if (String(pago.id) !== idPago || referencia === undefined || pago.external_reference !== referencia) {
+    plog.error({ revisionHumana: true }, 'El pago del pspReference no es de esta transacción: no se reembolsa')
+    return fallo(MENSAJE_PAGO_AJENO)
+  }
+  if (pago.status !== 'approved') {
+    plog.warn({ estado: estadoParaLog(pago.status) }, 'Pago no aprobado en Mercado Pago: no se pide el reembolso')
+    return fallo(MENSAJE_PAGO_NO_REEMBOLSABLE)
+  }
+  if (medio.veredicto === 'no_reembolsable') {
+    plog.warn({ medio: medio.medio, amount }, 'Medio sin reembolso por API: no se pide a Mercado Pago')
+    return fallo(mensajeMedioNoReembolsable(medio))
+  }
+  const cobrado = pago.transaction_amount
+  const reembolsado = pago.transaction_amount_refunded ?? 0
+  if (typeof cobrado !== 'number') {
+    plog.warn({}, 'Pago sin importe cobrado legible: no se puede verificar el saldo; no se pide nada')
+    return fallo(MENSAJE_PAGO_SIN_VERIFICAR)
+  }
+  if (pesos > cobrado - reembolsado) {
+    plog.warn({ amount, cobrado, reembolsado }, 'Reembolso mayor que el saldo reembolsable: no se pide')
+    return fallo(MENSAJE_REEMBOLSO_EXCEDE)
+  }
+  const total = reembolsado === 0 && pesos === cobrado
 
   // La consulta previa pudo agotar el plazo: sin tiempo NO se crea nada, y eso sí es un fallo cierto (nada existe en
   // Mercado Pago). Crear con la señal ya abortada solo fabricaría un «desconocido» falso.
@@ -195,7 +210,7 @@ export async function reembolsarPago(ctx: ContextoFirmado, deps: DependenciasRee
     return fallo(MENSAJE_REEMBOLSO_SIN_TIEMPO)
   }
 
-  const clave = randomUUID()
+  const clave = `reembolso-${claveSaleor}`
   try {
     const reembolso = await deps.mercadopago.reembolsar(
       idPago,
@@ -224,7 +239,7 @@ export async function reembolsarPago(ctx: ContextoFirmado, deps: DependenciasRee
       { ...resumenError(err), amount },
       'Estado del reembolso en Mercado Pago desconocido; se responde sin resultado final (REFUND_REQUEST) para no cerrarlo como fallido',
     )
-    return { pspReference: referenciaReembolsoSinId(idPago, clave) }
+    return { pspReference: referenciaReembolsoSinId(idPago, claveSaleor) }
   }
 }
 

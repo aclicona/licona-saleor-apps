@@ -91,11 +91,25 @@ export interface LogConciliacion {
   fatal(obj: object, msg: string): void
 }
 
+/**
+ * Memoria entre corridas, en el proceso (revisión de seguridad de la parte 5, M3). Solo optimiza: perderla al
+ * reiniciar no cambia ninguna decisión. Por candidata: cuándo se revisó por última vez (las nunca revisadas y las
+ * revisadas hace más van primero, así ninguna se queda sin turno detrás de las demás) y qué avisos de revisión humana
+ * ya se emitieron (repetidos bajan a `warn` con `repetido: true`). Se poda lo que ya no aparece en el listado.
+ */
+export type MemoriaConciliacion = Map<string, { revisada: number; avisos: Set<string> }>
+
+export function nuevaMemoriaConciliacion(): MemoriaConciliacion {
+  return new Map()
+}
+
 export interface DependenciasConciliacion {
   mercadopago: Pick<ClienteMercadoPago, 'buscarPagosPorReferencia' | 'listarReembolsos'>
   saleor: Pick<ClienteSaleor, 'listarTransaccionesAbiertas' | 'listarTransaccionesConReembolso' | 'reportarEvento'>
   ahora: () => Date
   log: LogConciliacion
+  /** Por defecto, una nueva en cada corrida (sin memoria: de la más vieja a la más nueva). */
+  memoria?: MemoriaConciliacion
 }
 
 export interface ResultadoCobros {
@@ -195,6 +209,43 @@ async function listarSeguro(
   }
 }
 
+/**
+ * Orden de revisión: primero las nunca revisadas, luego las revisadas hace más; a igualdad, la más vieja (M3: antes
+ * se tomaban siempre las 20 más nuevas y las viejas no llegaban nunca). No muta la entrada.
+ */
+function priorizar<T>(items: readonly T[], clave: (x: T) => string, creada: (x: T) => number, memoria: MemoriaConciliacion): T[] {
+  const turno = (x: T) => memoria.get(clave(x))?.revisada ?? Number.NEGATIVE_INFINITY
+  const fecha = (x: T) => (Number.isFinite(creada(x)) ? creada(x) : Number.NEGATIVE_INFINITY)
+  return [...items].sort((a, b) => turno(a) - turno(b) || fecha(a) - fecha(b))
+}
+
+/** Olvida las candidatas de un paso que ya no están en el listado (cerradas o fuera de la ventana). */
+function podar(memoria: MemoriaConciliacion, prefijo: string, vigentes: ReadonlySet<string>): void {
+  for (const k of memoria.keys()) if (k.startsWith(prefijo) && !vigentes.has(k)) memoria.delete(k)
+}
+
+/**
+ * Log de una candidata: marca su turno y no repite el mismo aviso de revisión humana en cada corrida (el segundo y
+ * siguientes van a `warn` con `repetido: true`). `fatal` nunca se rebaja: es dinero.
+ */
+function logDeCandidata(deps: DependenciasConciliacion, memoria: MemoriaConciliacion, clave: string): LogConciliacion {
+  const { log } = deps
+  const entrada = memoria.get(clave) ?? { revisada: 0, avisos: new Set<string>() }
+  memoria.set(clave, { revisada: deps.ahora().getTime(), avisos: entrada.avisos })
+  return {
+    info: (obj, msg) => log.info(obj, msg),
+    warn: (obj, msg) => log.warn(obj, msg),
+    fatal: (obj, msg) => log.fatal(obj, msg),
+    error: (obj, msg) => {
+      if ((obj as { revisionHumana?: unknown }).revisionHumana === true) {
+        if (entrada.avisos.has(msg)) return log.warn({ ...obj, repetido: true }, msg)
+        entrada.avisos.add(msg)
+      }
+      log.error(obj, msg)
+    },
+  }
+}
+
 // ─── Paso 1: cobros abiertos ────────────────────────────────────────────────────────────────────────────────────
 
 function esCobroAbierto(t: TransaccionConciliable, appId: string): boolean {
@@ -207,11 +258,12 @@ function esCobroAbierto(t: TransaccionConciliable, appId: string): boolean {
 }
 
 async function conciliarCobro(t: TransaccionConciliable, deps: DependenciasConciliacion, r: ResultadoCobros): Promise<void> {
-  const { mercadopago, log, ahora } = deps
+  const { mercadopago, log } = deps
   let referencia: string
   try {
     referencia = referenciaParaMercadoPago(t.id)
   } catch {
+    log.warn({ transactionId: t.id }, 'Conciliación: id de transacción sin la forma esperada; no se puede derivar la referencia, no se toca')
     return
   }
   const campos = { transactionId: t.id, referencia }
@@ -243,6 +295,11 @@ async function conciliarCobro(t: TransaccionConciliable, deps: DependenciasConci
     const pago = buenos[0]!
     if (aprobados.length > 1) {
       log.fatal({ ...campos, pagos: aprobados.map((p) => p.id), revisionHumana: true }, 'Conciliación: más de un pago aprobado para la transacción; posible doble cobro')
+    }
+    // M1 (revisión de seguridad de la parte 5): cobro sobre una transacción anulada. Se reporta (queda visible y
+    // reembolsable en Saleor) pero nunca en silencio.
+    if (t.events.some((e) => e.type === 'CANCEL_SUCCESS')) {
+      log.fatal({ ...campos, pagoMercadoPago: pago.id, revisionHumana: true }, 'Conciliación: pago aprobado sobre una transacción anulada; se reporta, hay que reembolsarlo')
     }
     const res = await reportar(
       deps,
@@ -284,11 +341,6 @@ async function conciliarCobro(t: TransaccionConciliable, deps: DependenciasConci
     )
     return
   }
-  if (ahora().getTime() - inicioPreferencia(t) < EXPIRACION_PREFERENCIA_MS + MARGEN_CIERRE_MS) {
-    r.vigentes++
-    return
-  }
-
   const pspReference = t.pspReference !== '' ? t.pspReference : `${PREFIJO_PSP_SIN_COBRO}${referencia}`
   const res = await reportar(
     deps,
@@ -331,10 +383,23 @@ async function conciliarCobros(deps: DependenciasConciliacion, desde: Date): Pro
     return r
   }
   const abiertas = listado.transacciones.filter((t) => esCobroAbierto(t, appId))
-  if (abiertas.length > MAX_POR_CORRIDA) {
-    log.warn({ paso: 'cobros', pendientes: abiertas.length - MAX_POR_CORRIDA }, 'Conciliación: más candidatas que el tope por corrida; el resto queda para la siguiente')
+  // M3: la preferencia aún vigente (inicio + vigencia + margen) no se consulta: no se cerraría y gastaría turno. Un
+  // aprobado sin notificar se recupera en la primera corrida tras el vencimiento.
+  const limite = deps.ahora().getTime() - (EXPIRACION_PREFERENCIA_MS + MARGEN_CIERRE_MS)
+  const vencidas = abiertas.filter((t) => {
+    const inicio = inicioPreferencia(t)
+    return !Number.isFinite(inicio) || inicio <= limite
+  })
+  r.vigentes = abiertas.length - vencidas.length
+  if (vencidas.length > MAX_POR_CORRIDA) {
+    log.warn({ paso: 'cobros', pendientes: vencidas.length - MAX_POR_CORRIDA }, 'Conciliación: más candidatas que el tope por corrida; el resto queda para la siguiente')
   }
-  for (const t of abiertas.slice(0, MAX_POR_CORRIDA)) await conciliarCobro(t, deps, r)
+  const memoria = deps.memoria ?? nuevaMemoriaConciliacion()
+  const clave = (t: TransaccionConciliable) => `cobro:${t.id}`
+  podar(memoria, 'cobro:', new Set(vencidas.map(clave)))
+  for (const t of priorizar(vencidas, clave, inicioPreferencia, memoria).slice(0, MAX_POR_CORRIDA)) {
+    await conciliarCobro(t, { ...deps, log: logDeCandidata(deps, memoria, clave(t)) }, r)
+  }
   return r
 }
 
@@ -403,11 +468,19 @@ async function decidirSinId(t: TransaccionConciliable, request: EventoConFecha, 
   if (!Number.isFinite(creada)) return { tipo: 'sin-decidir', motivo: 'request sin fecha' }
 
   const reembolsos = await deps.mercadopago.listarReembolsos(idPago)
-  // Reembolsos del importe que Saleor no conoce. Solo CERO permite afirmar «no se creó»: uno fuera de la ventana (MP
-  // lo procesó tarde tras un 5xx, relojes distintos) no se ignora, se deja a una persona.
-  const candidatos = reembolsos.filter((x) => !conocidos.has(String(x.id)) && x.amount === pesos)
+  // Reembolsos que Saleor no conoce. Del importe pedido: candidatos. Solo CERO permite afirmar «no se creó»: uno fuera
+  // de la ventana (MP lo procesó tarde tras un 5xx, relojes distintos) no se ignora, se deja a una persona.
+  const desconocidos = reembolsos.filter((x) => !conocidos.has(String(x.id)))
+  const candidatos = desconocidos.filter((x) => x.amount === pesos)
   if (candidatos.length === 0) {
     if (deps.ahora().getTime() - creada <= MARGEN_REEMBOLSO_MS) return { tipo: 'esperar', motivo: 'sin candidatos aún' }
+    // M4 (revisión de seguridad): «no se creó» exige además que NINGÚN reembolso desconocido, de cualquier importe
+    // (o sin fecha legible), caiga en la ventana: el importe que MP registra puede no ser exactamente el pedido.
+    const enLaVentana = desconocidos.filter((x) => {
+      const f = Date.parse(x.date_created ?? '')
+      return !Number.isFinite(f) || enVentana(f, creada)
+    })
+    if (enLaVentana.length > 0) return { tipo: 'sin-decidir', motivo: 'reembolso desconocido de otro importe en la ventana' }
     return { tipo: 'fallo', mensaje: MENSAJE_REEMBOLSO_NO_REGISTRADO }
   }
   const unico = candidatos.length === 1 ? candidatos[0]! : undefined
@@ -490,7 +563,16 @@ async function conciliarReembolsos(deps: DependenciasConciliacion, desde: Date):
   const pendientes = listado.transacciones
     .filter((t) => deLaApp(t, appId) && t.refundPendingAmount > 0)
     .flatMap((t) => requestsAbiertos(t).map((request) => ({ t, request })))
-  for (const { t, request } of pendientes.slice(0, MAX_POR_CORRIDA)) await conciliarReembolso(t, request, deps, r)
+  if (pendientes.length > MAX_POR_CORRIDA) {
+    log.warn({ paso: 'reembolsos', pendientes: pendientes.length - MAX_POR_CORRIDA }, 'Conciliación: más reembolsos pendientes que el tope por corrida; el resto queda para la siguiente')
+  }
+  const memoria = deps.memoria ?? nuevaMemoriaConciliacion()
+  type Pendiente = (typeof pendientes)[number]
+  const clave = (p: Pendiente) => `reembolso:${p.t.id}|${p.request.pspReference}`
+  podar(memoria, 'reembolso:', new Set(pendientes.map(clave)))
+  for (const p of priorizar(pendientes, clave, (x) => Date.parse(x.request.createdAt), memoria).slice(0, MAX_POR_CORRIDA)) {
+    await conciliarReembolso(p.t, p.request, { ...deps, log: logDeCandidata(deps, memoria, clave(p)) }, r)
+  }
   return r
 }
 
