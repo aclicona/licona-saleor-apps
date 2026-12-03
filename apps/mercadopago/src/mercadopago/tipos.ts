@@ -8,4 +8,7 @@ import type { MercadoPagoClient } from './cliente.js'
 
 export type { PagoMercadoPago, PreferenciaMercadoPago } from './cliente.js'
 
-export type ClienteMercadoPago = Pick<MercadoPagoClient, 'crearPreferencia' | 'obtenerPreferencia' | 'buscarPagosPorReferencia'>
+export type ClienteMercadoPago = Pick<
+  MercadoPagoClient,
+  'crearPreferencia' | 'obtenerPreferencia' | 'buscarPagosPorReferencia' | 'obtenerPago'
+>

@@ -1,0 +1,15 @@
+{
+  "mutacion": "transactionEventReport",
+  "caso": "notificacion_aprobada",
+  "documento": "mutation TransactionEventReport( $transactionId: ID! $type: TransactionEventTypeEnum! $amount: PositiveDecimal! $pspReference: String! $message: String $availableActions: [TransactionActionEnum!] ) { transactionEventReport( id: $transactionId type: $type amount: $amount pspReference: $pspReference message: $message availableActions: $availableActions ) { alreadyProcessed transaction { id } errors { field message code } } }",
+  "variables": {
+    "transactionId": "VHJhbnNhY3Rpb25JdGVtOjVmMGMyYTFlLThiN2QtNGMzYS05ZTIxLTBhMWIyYzNkNGU1Zg==",
+    "type": "CHARGE_SUCCESS",
+    "amount": "120000",
+    "pspReference": "1234567890",
+    "message": "Mercado Pago: approved",
+    "availableActions": [
+      "REFUND"
+    ]
+  }
+}

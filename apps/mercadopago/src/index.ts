@@ -2,7 +2,8 @@ import Fastify, { type FastifyRequest } from 'fastify'
 import { comprobarDerivaDesdeManifiesto } from '@licona/webhook-utils'
 import { ErrorDeConfiguracion, cargarConfig, type ConfigPagos } from './config.js'
 import { construirManifiesto } from './manifest.js'
-import { manejadoresSincronos } from './webhooks/sincronos.js'
+import { manejadorNotificaciones, manejadoresSincronos } from './webhooks/sincronos.js'
+import { RUTA_NOTIFICACIONES } from './webhooks/transaction-initialize.js'
 import { manejadorListo, manejadorRegistro, manejadorSalud, seguimientoDeriva } from './lib/registro.js'
 import { avisoNivelLogInvalido, opcionesServidor } from './lib/logging.js'
 
@@ -58,6 +59,10 @@ app.get('/api/health/ready', manejadorListo)
 
 // Los 6 webhooks síncronos de pago: firma JWS y respuesta fija «no disponible» (parte 1).
 for (const [ruta, manejador] of Object.entries(manejadoresSincronos(config))) app.post(ruta, manejador)
+
+// Notificaciones de Mercado Pago (parte 4): firma x-signature, consulta del pago y transactionEventReport.
+// Apagada o sin token de Saleor responde 503 (Mercado Pago reintenta).
+app.post(RUTA_NOTIFICACIONES, manejadorNotificaciones(config))
 
 const PORT = parseInt(process.env.PORT ?? '3004', 10)
 app.listen({ port: PORT, host: '0.0.0.0' }, (err) => {

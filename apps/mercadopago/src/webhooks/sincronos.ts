@@ -1,6 +1,8 @@
 import type { ConfigPagos } from '../config.js'
 import { RUTAS_WEBHOOKS } from '../manifest.js'
+import { crearClienteSaleor, type FetchFn as FetchSaleor } from '../lib/saleor-client.js'
 import { MercadoPagoClient, type FetchFn } from '../mercadopago/cliente.js'
+import { crearManejadorNotificaciones } from './mercadopago-incoming.js'
 import type { Manejador } from './manejador-apagado.js'
 import { crearManejadorPaymentGatewayInitialize } from './payment-gateway-initialize.js'
 import { crearManejadorTransactionCancel } from './transaction-cancel.js'
@@ -14,6 +16,8 @@ export interface OpcionesManejadores {
   fetchFn?: FetchFn
   /** Reloj para la vigencia de la preferencia y la guardia. Por defecto, `new Date()`. */
   ahora?: () => Date
+  /** Doble de prueba del `fetch` del cliente de Saleor (notificaciones). Por defecto, el global. */
+  fetchSaleor?: FetchSaleor
 }
 
 /**
@@ -24,14 +28,7 @@ export interface OpcionesManejadores {
  * (`MERCADOPAGO_ACTIVA=true`): apagada, ningún handler tiene con qué llamar a Mercado Pago.
  */
 export function manejadoresSincronos(config: ConfigPagos, opciones: OpcionesManejadores = {}): Record<string, Manejador> {
-  const deps: DependenciasPago | undefined = config.activa
-    ? {
-        mercadopago: new MercadoPagoClient({ accessToken: config.mercadopago.accessToken, fetchFn: opciones.fetchFn }),
-        ahora: opciones.ahora ?? (() => new Date()),
-        appUrl: config.mercadopago.appUrl,
-        storefrontUrl: config.mercadopago.storefrontUrl,
-      }
-    : undefined
+  const deps = dependenciasPago(config, opciones)
   return {
     [RUTAS_WEBHOOKS.paymentGatewayInitialize]: crearManejadorPaymentGatewayInitialize(config),
     [RUTAS_WEBHOOKS.transactionInitialize]: crearManejadorTransactionInitialize(config, deps),
@@ -40,4 +37,35 @@ export function manejadoresSincronos(config: ConfigPagos, opciones: OpcionesMane
     [RUTAS_WEBHOOKS.transactionRefund]: crearManejadorTransactionRefund(config),
     [RUTAS_WEBHOOKS.transactionCancel]: crearManejadorTransactionCancel(config),
   }
+}
+
+/** Dependencias de los handlers encendidos; `undefined` con la App apagada (ningún handler tiene con qué hacer red). */
+function dependenciasPago(config: ConfigPagos, opciones: OpcionesManejadores): DependenciasPago | undefined {
+  return config.activa
+    ? {
+        mercadopago: new MercadoPagoClient({ accessToken: config.mercadopago.accessToken, fetchFn: opciones.fetchFn }),
+        ahora: opciones.ahora ?? (() => new Date()),
+        appUrl: config.mercadopago.appUrl,
+        storefrontUrl: config.mercadopago.storefrontUrl,
+      }
+    : undefined
+}
+
+/**
+ * Handler de `RUTA_NOTIFICACIONES` (parte 4, B-2821): las notificaciones de Mercado Pago. Mismo cliente y mismo
+ * interruptor que los síncronos. El cliente de Saleor se arma en cada notificación desde el entorno, como
+ * `appRegistrada` de wompi: sin `SALEOR_API_URL`/`SALEOR_APP_TOKEN` el handler responde 503 (arranque degradado).
+ */
+export function manejadorNotificaciones(config: ConfigPagos, opciones: OpcionesManejadores = {}): Manejador {
+  const deps = dependenciasPago(config, opciones)
+  if (!config.activa || !deps) return crearManejadorNotificaciones(config)
+  return crearManejadorNotificaciones(config, {
+    mercadopago: deps.mercadopago,
+    webhookSecret: config.mercadopago.webhookSecret,
+    saleor: () => {
+      const apiUrl = process.env.SALEOR_API_URL?.trim()
+      const token = process.env.SALEOR_APP_TOKEN?.trim()
+      return apiUrl && token ? crearClienteSaleor({ apiUrl, token, fetchFn: opciones.fetchSaleor }) : null
+    },
+  })
 }

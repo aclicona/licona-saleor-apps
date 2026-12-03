@@ -11,7 +11,9 @@ import { describe, expect, it } from 'vitest'
  * excepciones (`PERMITIDOS`): solo `mercadopago/cliente.ts`. Y como el cliente ya existe, «apagada» se garantiza con
  * un segundo candado sobre quién importa el cliente. Parte 3 (B-2820): fuera de `src/mercadopago/` solo lo importa
  * `webhooks/sincronos.ts` (`IMPORTADORES_DEL_CLIENTE`), que lo construye únicamente con `MERCADOPAGO_ACTIVA=true`;
- * los handlers y la guardia dependen de `mercadopago/tipos.ts`.
+ * los handlers y la guardia dependen de `mercadopago/tipos.ts`. Parte 4 (B-2821): `lib/saleor-client.ts` puede llamar a
+ * `fetch(` para hablar con SALEOR (`PERMITIDOS_SOLO_FETCH`), nunca mencionar la API de Mercado Pago; y `sincronos.ts`
+ * sigue siendo el único que construye el cliente, ahora también para las notificaciones.
  */
 
 const PROHIBIDO: Array<[RegExp, string]> = [
@@ -21,6 +23,9 @@ const PROHIBIDO: Array<[RegExp, string]> = [
 
 /** Únicos fuentes (relativos a `src/`) que pueden hacer red hacia Mercado Pago. */
 const PERMITIDOS = new Set(['mercadopago/cliente.ts'])
+
+/** Fuentes que pueden llamar a `fetch(` hacia Saleor, pero no mencionar la API de Mercado Pago (parte 4). */
+const PERMITIDOS_SOLO_FETCH = new Set(['lib/saleor-client.ts'])
 
 /** Únicos fuentes fuera de `src/mercadopago/` que pueden importar el cliente (parte 3). */
 const IMPORTADORES_DEL_CLIENTE = ['webhooks/sincronos.ts']
@@ -60,13 +65,17 @@ describe('candado: sin red hacia Mercado Pago fuera del cliente (B-430 partes 1 
     expect(archivos.length).toBeGreaterThan(5)
     const encontrados = archivos
       .filter((f) => !PERMITIDOS.has(rel(f)))
-      .flatMap((f) => hallazgos(readFileSync(f, 'utf8')).map((p) => `${rel(f)} -> ${p}`))
+      .flatMap((f) =>
+        hallazgos(readFileSync(f, 'utf8'))
+          .filter((p) => !(PERMITIDOS_SOLO_FETCH.has(rel(f)) && p === 'fetch('))
+          .map((p) => `${rel(f)} -> ${p}`),
+      )
     expect(encontrados).toEqual([])
   })
 
   it('cada excepción de PERMITIDOS existe (la lista no se pudre)', () => {
     const archivos = new Set(fuentesDeProduccion(raiz).map(rel))
-    for (const permitido of PERMITIDOS) expect(archivos.has(permitido)).toBe(true)
+    for (const permitido of [...PERMITIDOS, ...PERMITIDOS_SOLO_FETCH]) expect(archivos.has(permitido)).toBe(true)
   })
 
   it.each([
@@ -90,5 +99,7 @@ describe('candado: sin red hacia Mercado Pago fuera del cliente (B-430 partes 1 
     const fuente = readFileSync(join(raiz, 'webhooks/sincronos.ts'), 'utf8')
     expect(fuente.match(/new MercadoPagoClient\(/g)).toHaveLength(1)
     expect(fuente).toMatch(/config\.activa\s*\?\s*\{\s*mercadopago: new MercadoPagoClient\(/)
+    // Las notificaciones (parte 4) reutilizan esas dependencias: con la App apagada el handler no recibe cliente.
+    expect(fuente).toMatch(/if \(!config\.activa \|\| !deps\) return crearManejadorNotificaciones\(config\)/)
   })
 })

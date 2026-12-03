@@ -2,7 +2,7 @@
  * Verificación de la firma de las notificaciones (webhooks) de Mercado Pago (B-430 parte 2, B-2819).
  *
  * No confundir con `src/lib/firma.ts`, que verifica la firma JWS de Saleor. Función pura: la usará el endpoint
- * `/mercadopago-incoming` de la parte 4; hoy ningún handler la llama.
+ * `/mercadopago-incoming` (parte 4, `webhooks/mercadopago-incoming.ts`).
  *
  * Algoritmo (fuente y fecha en `docs/mercadopago-estados.md` § Firma):
  *   1. La cabecera `x-signature` trae `ts=<ts>,v1=<hmac hex>`.

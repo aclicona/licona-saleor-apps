@@ -107,6 +107,10 @@ y guía de Checkout Pro DOC`payment-notifications.md`.
   ningún pago. Además rechaza un `data.id` con `;` o `:`. Si en la parte 4 se ve que MP omite `x-request-id` en
   notificaciones legítimas, se revisa esta postura con esa evidencia.
 - La antigüedad de `ts` (repeticiones) no la comprueba `firma.ts`; la decide la parte 4.
+- **Parte 4 (B-2821, `src/webhooks/mercadopago-incoming.ts`):** no se acota la antigüedad de `ts`. Una notificación
+  repetida solo provoca otra consulta de `GET /v1/payments/{id}` (la verdad) y, a lo sumo, un `transactionEventReport`
+  idempotente; acotarla sin saber cómo firma MP sus reintentos (`[NV]`) podría rechazar reintentos legítimos. La
+  postura de rechazo sin `x-request-id` se mantiene hasta tener evidencia de la cuenta de pruebas (B-2824).
 
 ### Cuerpo de la notificación de pago
 
