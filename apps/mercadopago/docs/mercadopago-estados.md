@@ -314,22 +314,31 @@ respuesta a Saleor se perdió (5xx, corte), Saleor reintenta con la MISMA `idemp
 el pago `refunded` o sin saldo. Responder ahí `REFUND_FAILURE` sin preguntar dejaba en Saleor un fallo final con el
 dinero devuelto. Ahora, en esos tres rechazos —pago `refunded`; psp de preferencia cuyo **único** pago de la referencia
 está `refunded` (con varios, `REFUND_FAILURE` sin POST); importe mayor que el saldo— y **siempre después** de comprobar
-que el pago es de esta transacción (un pago ajeno sigue en `REFUND_FAILURE` sin POST), se repite el
-`POST /v1/payments/{id}/refunds` con la misma `X-Idempotency-Key` y el importe de Saleor, y decide Mercado Pago:
+que el pago es de esta transacción (un pago ajeno sigue en `REFUND_FAILURE` sin POST), se consultan los reembolsos
+del pago (`GET /v1/payments/{id}/refunds`, tope de 4 s). **Solo si existe uno de EXACTAMENTE el importe pedido** que no
+esté `rejected`/`cancelled` —la huella del POST original— se repite el `POST /v1/payments/{id}/refunds` con la misma
+`X-Idempotency-Key` y el importe de Saleor (revisión de seguridad, MEDIUM: una petición nueva del operador que excede
+el saldo no se manda a ciegas, por si MP la recortara al saldo y saliera dinero de más). Sin ese reembolso, o si la
+consulta falla o agota el plazo, `REFUND_FAILURE` con el rechazo original y sin POST (lado seguro: el operador
+reintenta). Con la huella, decide Mercado Pago:
 
 | Respuesta de MP a la repetición | A Saleor |
 |---|---|
 | devuelve el reembolso (repetición idempotente) | como el camino normal: `approved` → `REFUND_SUCCESS` con su id, etc. |
-| devuelve un reembolso de **otro** importe | `REFUND_FAILURE` con el rechazo original + revisión humana (no se adopta) |
+| devuelve un reembolso de **otro** importe, o sin importe numérico | `REFUND_FAILURE` con el rechazo original + revisión humana (no se adopta) |
 | 4xx (salvo 408/429) | `REFUND_FAILURE` con el mensaje del rechazo original (fallo cierto) |
 | timeout, red, 5xx, 408/429 | asíncrona con `<pago>:reembolso-sin-id:<clave>` (la conciliación lo casa) |
 
 El cuerpo de la repetición es vacío (total) solo si lo pedido es el cobro entero y MP lo da por devuelto del todo;
 con un saldo parcial ya devuelto va siempre `amount`, porque un POST total devolvería el **resto** y Saleor anotaría el
-pedido entero. Una petición NUEVA (otra clave) que excede el saldo también llega a MP, que la rechaza: no se relaja
-ninguna protección, solo cambia quién da el «no». **`[NV]`** que MP devuelva el MISMO reembolso (cuerpo y código) al
-repetir un POST con la misma `X-Idempotency-Key`: la doc dice que la clave evita duplicados, no qué responde; si en
-vez de eso respondiera 4xx, el resultado es el de antes (fallo falso, sin dinero de más).
+pedido entero. **`[NV]`, pendiente de probar en sandbox:** que MP rechace con 4xx un reembolso mayor que el saldo y que
+repetir un POST con la misma `X-Idempotency-Key` devuelva el MISMO reembolso (mismo id); la doc dice que la clave
+evita duplicados, no qué responde. Si respondiera 4xx, el resultado es el de antes (fallo falso, sin dinero de más).
+
+**Plazo agotado en la consulta previa (LOW, se mantiene).** Si las consultas previas (pago, búsqueda o reembolsos)
+agotan el plazo global, la respuesta sigue siendo `REFUND_FAILURE` (en un reintento, con el rechazo original) sin
+crear nada: es un fallo cierto, porque nada se pidió a MP en esa entrega. En un reintento real de Saleor eso deja el
+fallo falso de antes de B-2846; es poco probable (cada consulta tiene tope de 4 s) y el operador lo ve en el pedido.
 
 El último caso es el B-1071/B-1077 de wompi: el reembolso pudo crearse, y `REFUND_FAILURE` es final en Saleor e
 invita a reembolsar dos veces. La referencia es única por petición (Saleor guarda un solo request por psp), lleva el
