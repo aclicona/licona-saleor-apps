@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   ErrorSiigo,
   MARGEN_RENOVACION_MS,
+  MAX_PAGINAS_SIIGO,
   crearClienteSiigo,
   type CredencialesSiigo,
   type OpcionesClienteSiigo,
@@ -269,5 +270,89 @@ describe('cliente de Siigo: clasificación de errores de crearFactura', () => {
   it('2xx con solo id: nombre y número opcionales', async () => {
     const { fetch } = dobleFetch(auth(), json({ id: 'uuid-9' }))
     expect(await cliente(fetch).crearFactura(CUERPO)).toEqual({ id: 'uuid-9' })
+  })
+})
+
+describe('cliente de Siigo: consultas de solo lectura (B-2816)', () => {
+  it('consultar hace GET con token, Partner-Id y los parámetros en la query', async () => {
+    const { fetch, llamadas } = dobleFetch(auth(), json([{ id: 24446, code: '1', name: 'Factura' }]))
+    const datos = await cliente(fetch).consultar('/v1/document-types', { type: 'FV' })
+    expect(datos).toEqual([{ id: 24446, code: '1', name: 'Factura' }])
+    expect(llamadas[1].url).toBe('https://siigo.test/v1/document-types?type=FV')
+    expect(llamadas[1].init.method).toBe('GET')
+    expect(cabeceras(llamadas[1].init)).toMatchObject({ Authorization: 'Bearer tok-1', 'Partner-Id': 'licona-store' })
+    expect(llamadas[1].init.body).toBeUndefined()
+  })
+
+  it('consultar renueva el token una vez ante 401', async () => {
+    const { fetch, llamadas } = dobleFetch(auth('tok-1'), json({}, 401), auth('tok-2'), json([]))
+    expect(await cliente(fetch).consultar('/v1/taxes')).toEqual([])
+    expect(cabeceras(llamadas[3].init).Authorization).toBe('Bearer tok-2')
+  })
+
+  it('consultar con HTTP de error → ErrorSiigo de operación consulta con los códigos, sin credenciales', async () => {
+    const { fetch } = dobleFetch(auth(), json({ Errors: [{ Code: 'invalid_parameter', Message: 'x' }] }, 400))
+    const e = await errorDe(cliente(fetch).consultar('/v1/invoices'))
+    expect(e).toMatchObject({ operacion: 'consulta', status: 400, codigos: ['invalid_parameter'] })
+    expect(e.message).not.toContain('clave-de-prueba')
+    expect(e.message).not.toContain('tok-1')
+  })
+
+  it('consultar con fallo de red → ErrorSiigo consulta', async () => {
+    const { fetch } = dobleFetch(auth(), errorDeRed('ECONNRESET'))
+    expect(await errorDe(cliente(fetch).consultar('/v1/users'))).toMatchObject({ operacion: 'consulta' })
+  })
+
+  const pagina = (page: number, total: number, results: unknown[]) =>
+    json({ pagination: { page, page_size: 100, total_results: total }, results })
+  const fv = (n: number, observations?: string) => ({ id: `uuid-${n}`, name: `FV-1-${n}`, date: '2026-12-01', observations })
+
+  it('listarFacturas filtra por fecha de creación, pagina y devuelve id/nombre/observaciones', async () => {
+    const primera = Array.from({ length: 100 }, (_, i) => fv(i, `Pedido #${i}`))
+    const { fetch, llamadas } = dobleFetch(auth(), pagina(1, 101, primera), pagina(2, 101, [fv(100)]))
+    const r = await cliente(fetch).listarFacturas({ creadoDesde: '2026-11-30' })
+    expect(r).toHaveLength(101)
+    expect(r[0]).toEqual({ id: 'uuid-0', nombre: 'FV-1-0', fecha: '2026-12-01', observaciones: 'Pedido #0' })
+    expect(r[100]).toEqual({ id: 'uuid-100', nombre: 'FV-1-100', fecha: '2026-12-01' })
+    expect(llamadas[1].url).toBe('https://siigo.test/v1/invoices?created_start=2026-11-30&page=1&page_size=100')
+    expect(llamadas[2].url).toContain('page=2')
+  })
+
+  it('listarFacturas con una forma de respuesta desconocida → ErrorSiigo (no se asume «no hay facturas»)', async () => {
+    const { fetch } = dobleFetch(auth(), json({ algo: [] }))
+    expect(await errorDe(cliente(fetch).listarFacturas({ creadoDesde: '2026-11-30' }))).toMatchObject({ operacion: 'consulta' })
+  })
+
+  it('listarFacturas sin total_results o con una página vacía antes del total → ErrorSiigo', async () => {
+    const sinTotal = dobleFetch(auth(), json({ results: [] }))
+    expect(await errorDe(cliente(sinTotal.fetch).listarFacturas({ creadoDesde: '2026-11-30' }))).toMatchObject({ operacion: 'consulta' })
+    const vacia = dobleFetch(auth(), pagina(1, 5, [fv(1)]), pagina(2, 5, []))
+    expect(await errorDe(cliente(vacia.fetch).listarFacturas({ creadoDesde: '2026-11-30' }))).toMatchObject({ operacion: 'consulta' })
+  })
+
+  it('listarFacturas sigue paginando aunque Siigo devuelva páginas más cortas que page_size', async () => {
+    const { fetch } = dobleFetch(auth(), pagina(1, 3, [fv(1), fv(2)]), pagina(2, 3, [fv(3)]))
+    expect(await cliente(fetch).listarFacturas({ creadoDesde: '2026-11-30' })).toHaveLength(3)
+  })
+
+  it('listarFacturas que recibe siempre la misma página (ignora `page`) → ErrorSiigo, no un listado «completo» con duplicados', async () => {
+    const llena = Array.from({ length: 100 }, (_, i) => fv(i))
+    const pasos = Array.from({ length: MAX_PAGINAS_SIIGO }, () => json({ pagination: { total_results: 150 }, results: llena }))
+    const { fetch } = dobleFetch(auth(), ...pasos)
+    expect(await errorDe(cliente(fetch).listarFacturas({ creadoDesde: '2026-11-30' }))).toMatchObject({ operacion: 'consulta' })
+  })
+
+  it('listarFacturas: página anunciada distinta de la pedida o total que cambia → ErrorSiigo', async () => {
+    const otraPagina = dobleFetch(auth(), pagina(1, 3, [fv(1)]), pagina(1, 3, [fv(2)]))
+    expect(await errorDe(cliente(otraPagina.fetch).listarFacturas({ creadoDesde: '2026-11-30' }))).toMatchObject({ operacion: 'consulta' })
+    const cambia = dobleFetch(auth(), pagina(1, 3, [fv(1)]), pagina(2, 2, [fv(2)]))
+    expect(await errorDe(cliente(cambia.fetch).listarFacturas({ creadoDesde: '2026-11-30' }))).toMatchObject({ operacion: 'consulta' })
+  })
+
+  it('listarFacturas que supera el tope de páginas → ErrorSiigo (un listado truncado no prueba ausencia)', async () => {
+    const llena = Array.from({ length: 100 }, (_, i) => fv(i))
+    const pasos = Array.from({ length: MAX_PAGINAS_SIIGO }, (_, i) => pagina(i + 1, 1_000_000, llena))
+    const { fetch } = dobleFetch(auth(), ...pasos)
+    expect(await errorDe(cliente(fetch).listarFacturas({ creadoDesde: '2026-01-01' }))).toMatchObject({ operacion: 'consulta' })
   })
 })

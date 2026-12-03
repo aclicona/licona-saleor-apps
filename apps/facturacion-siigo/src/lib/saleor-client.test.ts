@@ -4,7 +4,9 @@ import { validarSubscriptions } from '@licona/webhook-utils'
 import { mapearFactura } from '../providers/siigo/mapear-factura.js'
 import {
   ErrorSaleor,
+  MAX_PAGINAS_SALEOR,
   MUTACION_ESCRIBIR_MARCA,
+  QUERY_PEDIDOS_PAGADOS,
   QUERY_PEDIDO_PARA_FACTURAR,
   clienteSaleorDesdeEntorno,
   crearClienteSaleor,
@@ -209,6 +211,51 @@ describe('cliente de Saleor: escribirMarca', () => {
   })
 })
 
+describe('cliente de Saleor: listarPedidosPagados (reconciliador, B-2816)', () => {
+  const nodo = (n: number, marca: string | null = null) => ({
+    node: { id: `id-${n}`, number: String(n), created: '2026-12-01T10:00:00+00:00', marca },
+  })
+  const pagina = (nodos: unknown[], hasNextPage: boolean, endCursor: string | null = null) =>
+    json({ data: { orders: { pageInfo: { hasNextPage, endCursor }, edges: nodos } } })
+
+  it('filtra pagados desde la fecha y pagina con el cursor', async () => {
+    const { fetch, llamadas } = dobleFetch(
+      pagina([nodo(1), nodo(2, '{"estado":"pendiente","intentos":1}')], true, 'c1'),
+      pagina([nodo(3)], false),
+    )
+    const r = await cliente(fetch).listarPedidosPagados(new Date('2026-11-01T00:00:00Z'))
+    expect(r).toEqual([
+      { id: 'id-1', numero: '1', creado: '2026-12-01T10:00:00+00:00', marcaCruda: null },
+      { id: 'id-2', numero: '2', creado: '2026-12-01T10:00:00+00:00', marcaCruda: '{"estado":"pendiente","intentos":1}' },
+      { id: 'id-3', numero: '3', creado: '2026-12-01T10:00:00+00:00', marcaCruda: null },
+    ])
+    const v1 = JSON.parse(llamadas[0].init.body as string)
+    expect(v1.query).toBe(QUERY_PEDIDOS_PAGADOS)
+    expect(v1.variables).toEqual({
+      first: 100,
+      after: null,
+      where: { chargeStatus: { oneOf: ['FULL', 'OVERCHARGED'] }, createdAt: { gte: '2026-11-01T00:00:00.000Z' } },
+    })
+    expect(JSON.parse(llamadas[1].init.body as string).variables.after).toBe('c1')
+  })
+
+  it('más páginas que el tope → ErrorSaleor respuesta (no se devuelve un listado truncado)', async () => {
+    const pasos = Array.from({ length: MAX_PAGINAS_SALEOR }, (_, i) => pagina([nodo(i)], true, `c${i}`))
+    const { fetch } = dobleFetch(...pasos)
+    expect(await errorDe(cliente(fetch).listarPedidosPagados(new Date()))).toMatchObject({ tipo: 'respuesta' })
+  })
+
+  it('hasNextPage sin endCursor → ErrorSaleor respuesta (no vuelve a la primera página)', async () => {
+    const { fetch } = dobleFetch(pagina([nodo(1)], true, null))
+    expect(await errorDe(cliente(fetch).listarPedidosPagados(new Date()))).toMatchObject({ tipo: 'respuesta' })
+  })
+
+  it('orders nulo (sin permiso) → ErrorSaleor respuesta', async () => {
+    const { fetch } = dobleFetch(json({ data: { orders: null } }))
+    expect(await errorDe(cliente(fetch).listarPedidosPagados(new Date()))).toMatchObject({ tipo: 'respuesta' })
+  })
+})
+
 describe('clienteSaleorDesdeEntorno', () => {
   it('lanza sin citar valores si falta la configuración', () => {
     expect(() => clienteSaleorDesdeEntorno({ SALEOR_API_URL: 'https://s.test/graphql/' })).toThrow('SALEOR_APP_TOKEN')
@@ -231,6 +278,7 @@ describe.skipIf(!process.env.SALEOR_SCHEMA_PATH)('documentos GraphQL contra el e
         [
           { name: 'PedidoParaFacturar', query: QUERY_PEDIDO_PARA_FACTURAR },
           { name: 'EscribirMarcaFacturacion', query: MUTACION_ESCRIBIR_MARCA },
+          { name: 'PedidosPagadosConMarca', query: QUERY_PEDIDOS_PAGADOS },
         ],
         esquema,
       ),

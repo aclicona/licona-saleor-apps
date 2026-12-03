@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { ErrorDeConfiguracion, SIIGO_API_URL_POR_DEFECTO, VARIABLES_REQUERIDAS, cargarConfig } from './config.js'
+import {
+  ErrorDeConfiguracion,
+  SIIGO_API_URL_POR_DEFECTO,
+  VARIABLES_REQUERIDAS,
+  cargarConfig,
+  credencialesSiigoDesdeEntorno,
+} from './config.js'
 
 const SECRETO = 'access-key-que-no-debe-aparecer'
 const TOKEN_APP = 'token-de-la-app-que-no-debe-aparecer'
@@ -139,5 +145,25 @@ describe('facturación activa', () => {
     expect(e.message).not.toContain(SECRETO)
     expect(e.message).not.toContain('id-invalido-xyz')
     expect(e.message).not.toContain('api@tienda.co')
+  })
+})
+
+describe('credencialesSiigoDesdeEntorno (scripts de operación, B-2816)', () => {
+  it('lee solo las credenciales, sin exigir FACTURACION_ACTIVA ni el catálogo', () => {
+    const c = credencialesSiigoDesdeEntorno({ SIIGO_USERNAME: 'u', SIIGO_ACCESS_KEY: SECRETO, SIIGO_PARTNER_ID: 'p' })
+    expect(c).toEqual({ username: 'u', accessKey: SECRETO, partnerId: 'p', apiUrl: SIIGO_API_URL_POR_DEFECTO })
+  })
+
+  it('faltantes → ErrorDeConfiguracion con los nombres, nunca los valores', () => {
+    let error: unknown
+    try {
+      credencialesSiigoDesdeEntorno({ SIIGO_ACCESS_KEY: SECRETO, SIIGO_API_URL: 'http://inseguro.test' })
+    } catch (e) {
+      error = e
+    }
+    expect(error).toBeInstanceOf(ErrorDeConfiguracion)
+    const e = error as ErrorDeConfiguracion
+    expect([...e.variables].sort()).toEqual(['SIIGO_API_URL', 'SIIGO_PARTNER_ID', 'SIIGO_USERNAME'])
+    expect(e.message).not.toContain(SECRETO)
   })
 })

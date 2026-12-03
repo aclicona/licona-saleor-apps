@@ -89,11 +89,11 @@ export type ConfigFacturacion =
 
 /** Configuración inválida con la facturación activa. Solo nombres de variables. */
 export class ErrorDeConfiguracion extends Error {
-  constructor(public readonly variables: readonly string[]) {
-    super(
-      'FACTURACION_ACTIVA=true pero la configuración de Siigo está incompleta o es inválida. ' +
-        `Revisar: ${variables.join(', ')}`,
-    )
+  constructor(
+    public readonly variables: readonly string[],
+    contexto = 'FACTURACION_ACTIVA=true pero la configuración de Siigo está incompleta o es inválida.',
+  ) {
+    super(`${contexto} Revisar: ${variables.join(', ')}`)
     this.name = 'ErrorDeConfiguracion'
   }
 }
@@ -172,4 +172,36 @@ export function cargarConfig(env: NodeJS.ProcessEnv = process.env): ConfigFactur
       enviarDian: env.SIIGO_ENVIAR_DIAN === VALOR_ACTIVA,
     },
   }
+}
+
+const esquemaCredenciales = esquemaSiigo.pick({
+  SIIGO_USERNAME: true,
+  SIIGO_ACCESS_KEY: true,
+  SIIGO_PARTNER_ID: true,
+  SIIGO_API_URL: true,
+})
+
+/** Credenciales de la API de Siigo, sin el resto de la configuración. */
+export type CredencialesEntorno = Pick<ConfigSiigo, 'username' | 'accessKey' | 'partnerId' | 'apiUrl'>
+
+/**
+ * Solo las credenciales de Siigo, para los scripts de operación de solo lectura
+ * (`scripts/catalogos-siigo.ts`, la búsqueda del reconciliador, B-2816): no exige
+ * `FACTURACION_ACTIVA` ni el catálogo, que es justo lo que esos scripts ayudan a
+ * configurar.
+ * @throws ErrorDeConfiguracion con los NOMBRES de las variables que faltan o son inválidas.
+ */
+export function credencialesSiigoDesdeEntorno(env: NodeJS.ProcessEnv = process.env): CredencialesEntorno {
+  const resultado = esquemaCredenciales.safeParse({
+    SIIGO_USERNAME: valor(env, 'SIIGO_USERNAME'),
+    SIIGO_ACCESS_KEY: valor(env, 'SIIGO_ACCESS_KEY'),
+    SIIGO_PARTNER_ID: valor(env, 'SIIGO_PARTNER_ID'),
+    SIIGO_API_URL: valor(env, 'SIIGO_API_URL') ?? SIIGO_API_URL_POR_DEFECTO,
+  })
+  if (!resultado.success) {
+    const variables = [...new Set(resultado.error.issues.map((i) => String(i.path[0])))]
+    throw new ErrorDeConfiguracion(variables, 'Faltan o son inválidas las credenciales de Siigo.')
+  }
+  const d = resultado.data
+  return { username: d.SIIGO_USERNAME, accessKey: d.SIIGO_ACCESS_KEY, partnerId: d.SIIGO_PARTNER_ID, apiUrl: d.SIIGO_API_URL }
 }

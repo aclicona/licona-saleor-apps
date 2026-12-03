@@ -58,6 +58,38 @@ export const MUTACION_ESCRIBIR_MARCA = `mutation EscribirMarcaFacturacion($id: I
   }
 }`
 
+/**
+ * Pedidos pagados con su marca, para el reconciliador (B-2816). Saleor no filtra
+ * por `privateMetadata` (`metadata` del `where` es solo la pública), así que se
+ * listan los pedidos pagados del rango y la marca se filtra en el cliente.
+ */
+export const QUERY_PEDIDOS_PAGADOS = `query PedidosPagadosConMarca($first: Int!, $after: String, $where: OrderWhereInput) {
+  orders(first: $first, after: $after, where: $where) {
+    pageInfo { hasNextPage endCursor }
+    edges { node { id number created marca: privateMetafield(key: "${CLAVE_MARCA}") } }
+  }
+}`
+
+export const TAMANO_PAGINA_SALEOR = 100
+/** Tope de páginas del listado: más allá se pide acotar el rango (`--desde`) en vez de truncar. */
+export const MAX_PAGINAS_SALEOR = 50
+
+interface RespuestaPedidos {
+  orders: {
+    pageInfo: { hasNextPage: boolean; endCursor: string | null }
+    edges: Array<{ node: { id: string; number: string; created: string; marca: string | null } }>
+  } | null
+}
+
+/** Pedido pagado con su marca cruda (listado del reconciliador). */
+export interface PedidoConMarca {
+  id: string
+  numero: string
+  /** ISO-8601 de creación del pedido. */
+  creado: string
+  marcaCruda: string | null
+}
+
 interface Bruto { gross: { amount: number }; net: { amount: number } }
 
 interface RespuestaPedido {
@@ -102,6 +134,12 @@ export interface ClienteSaleor {
   leerPedido(orderId: string): Promise<PedidoLeido | null>
   /** Escribe la marca de idempotencia en `privateMetadata[facturacion.siigo]`. */
   escribirMarca(orderId: string, marca: MarcaFacturacion): Promise<void>
+}
+
+/** Lo que además necesita el reconciliador (B-2816). */
+export interface ClienteSaleorReconciliacion extends ClienteSaleor {
+  /** Pedidos pagados (FULL/OVERCHARGED) creados desde `desde`, con su marca. */
+  listarPedidosPagados(desde: Date): Promise<PedidoConMarca[]>
 }
 
 /** Ruido de coma flotante fuera: los importes de Saleor son `Float`. */
@@ -156,7 +194,7 @@ function codigosGraphql(errores: unknown[]): string[] {
     .filter((c): c is string => typeof c === 'string')
 }
 
-export function crearClienteSaleor(opciones: OpcionesClienteSaleor): ClienteSaleor {
+export function crearClienteSaleor(opciones: OpcionesClienteSaleor): ClienteSaleorReconciliacion {
   const hacerFetch = opciones.fetch ?? globalThis.fetch
   const timeoutMs = opciones.timeoutMs ?? TIMEOUT_SALEOR_MS
 
@@ -220,6 +258,23 @@ export function crearClienteSaleor(opciones: OpcionesClienteSaleor): ClienteSale
         throw new ErrorSaleor('mutacion', 'no se pudo escribir la marca', undefined, resultado.errors.map((e) => e.code))
       }
     },
+
+    async listarPedidosPagados(desde) {
+      const where = { chargeStatus: { oneOf: ['FULL', 'OVERCHARGED'] }, createdAt: { gte: desde.toISOString() } }
+      const pedidos: PedidoConMarca[] = []
+      let after: string | null = null
+      for (let pagina = 0; pagina < MAX_PAGINAS_SALEOR; pagina++) {
+        const data: RespuestaPedidos = await ejecutar<RespuestaPedidos>(QUERY_PEDIDOS_PAGADOS, { first: TAMANO_PAGINA_SALEOR, after, where })
+        if (!data.orders) throw new ErrorSaleor('respuesta', 'orders devolvió null')
+        for (const { node } of data.orders.edges) {
+          pedidos.push({ id: node.id, numero: node.number, creado: node.created, marcaCruda: node.marca ?? null })
+        }
+        if (!data.orders.pageInfo.hasNextPage) return pedidos
+        if (!data.orders.pageInfo.endCursor) throw new ErrorSaleor('respuesta', 'hasNextPage sin endCursor')
+        after = data.orders.pageInfo.endCursor
+      }
+      throw new ErrorSaleor('respuesta', `más de ${MAX_PAGINAS_SALEOR} páginas de pedidos: acotar el rango con --desde`)
+    },
   }
 }
 
@@ -227,7 +282,7 @@ export function crearClienteSaleor(opciones: OpcionesClienteSaleor): ClienteSale
 export function clienteSaleorDesdeEntorno(
   env: NodeJS.ProcessEnv = process.env,
   extra: Pick<OpcionesClienteSaleor, 'fetch' | 'timeoutMs'> = {},
-): ClienteSaleor {
+): ClienteSaleorReconciliacion {
   const apiUrl = env.SALEOR_API_URL?.trim()
   const token = env.SALEOR_APP_TOKEN?.trim()
   if (!apiUrl || !token) throw new Error('SALEOR_API_URL o SALEOR_APP_TOKEN no están configuradas')
