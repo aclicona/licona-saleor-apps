@@ -1,0 +1,258 @@
+import type { ConfigSiigo } from '../../config.js'
+import type { CuerpoFacturaSiigo } from './mapear-factura.js'
+
+/**
+ * Cliente HTTP de la API de Siigo (B-440, parte 2 — B-2814).
+ *
+ * El handler todavía NO lo usa (eso es la parte 3): la App sigue apagada.
+ *
+ * Autenticación: `POST {apiUrl}/auth` con `{ username, access_key }` devuelve un
+ * `access_token` que dura ~24 h (`expires_in`, en segundos, si viene). Se guarda
+ * en memoria y se reutiliza hasta poco antes de vencer; si una llamada de API
+ * responde 401 se renueva UNA vez y se repite. `Partner-Id` viaja en TODAS las
+ * llamadas, la de auth incluida.
+ *
+ * Clasificación de fallos — la pregunta es «¿pudo quedar creada la factura?»,
+ * porque una factura electrónica emitida ante la DIAN no se des-emite:
+ *
+ *  - `no_creada`: con certeza no se emitió nada y reintentar es seguro.
+ *    401 persistente (tras renovar), 429, fallo de conexión ANTES de enviar
+ *    (DNS, conexión rechazada, timeout de conexión, TLS) y CUALQUIER fallo del
+ *    `POST /auth` (sin token no se envía la factura).
+ *  - `validacion`: Siigo leyó la factura y la rechazó (400, 422, 403, 404, 409…).
+ *    No se emitió, pero reintentar lo mismo vuelve a fallar: no reintentable.
+ *    Conserva los `Errors[].Code` del cuerpo (NO los `Message`: pueden citar el
+ *    documento del cliente).
+ *  - `ambiguo`: la petición salió y no sabemos qué pasó — timeout/abort, conexión
+ *    cortada a mitad, 5xx, 408, o un 2xx sin `id` legible. Revisión humana,
+ *    NUNCA reintento automático (sería una factura duplicada).
+ *
+ * Ante un error desconocido el default es `ambiguo`: el error seguro es no emitir.
+ *
+ * Este módulo no loguea: lanza `ErrorSiigo` sin token, `access_key` ni datos del
+ * cliente, y el llamador decide qué escribir (ver el candado `lib/candado-logs.test.ts`).
+ *
+ * ⚠️ Forma de las respuestas de Siigo (`access_token`, `expires_in`, `id`, `name`,
+ * `number`, `Errors[].Code`) tomada de su documentación pública/ejemplos, NO
+ * verificada contra su API real: se valida en la parte 3 con la cuenta de pruebas.
+ */
+
+export type ClaseErrorSiigo = 'no_creada' | 'validacion' | 'ambiguo'
+export type OperacionSiigo = 'auth' | 'crear_factura'
+
+/** Error tipado del cliente de Siigo. Nunca lleva credenciales ni datos personales. */
+export class ErrorSiigo extends Error {
+  constructor(
+    public readonly clase: ClaseErrorSiigo,
+    public readonly operacion: OperacionSiigo,
+    public readonly motivo: string,
+    public readonly status?: number,
+    /** `Errors[].Code` de Siigo, si venían en el cuerpo. */
+    public readonly codigos: readonly string[] = [],
+  ) {
+    super(`siigo ${operacion} ${clase}: ${motivo}${status ? ` (HTTP ${status})` : ''}${codigos.length ? ` [${codigos.join(', ')}]` : ''}`)
+    this.name = 'ErrorSiigo'
+  }
+
+  /** Solo `no_creada` admite reintento automático. */
+  get reintentable(): boolean {
+    return this.clase === 'no_creada'
+  }
+}
+
+/** Factura creada en Siigo. */
+export interface FacturaCreada {
+  /** Id (uuid) del comprobante en Siigo. */
+  id: string
+  /** Nombre del comprobante, p. ej. `FV-1-123`. */
+  nombre?: string
+  /** Consecutivo de la factura. */
+  numero?: number
+}
+
+export type CredencialesSiigo = Pick<ConfigSiigo, 'apiUrl' | 'username' | 'accessKey' | 'partnerId'>
+
+export interface OpcionesClienteSiigo {
+  /** Por defecto `globalThis.fetch`. Los tests inyectan un doble. */
+  fetch?: typeof fetch
+  /** Tope de cada petición (auth y API). */
+  timeoutMs?: number
+  /** Reloj inyectable (ms epoch) para la caducidad del token. */
+  ahora?: () => number
+}
+
+export interface ClienteSiigo {
+  crearFactura(cuerpo: CuerpoFacturaSiigo): Promise<FacturaCreada>
+}
+
+export const TIMEOUT_SIIGO_MS = 30_000
+/** Vigencia del token si Siigo no manda `expires_in`. */
+export const VIGENCIA_TOKEN_POR_DEFECTO_S = 24 * 60 * 60
+/** Se renueva el token este margen antes de que venza. */
+export const MARGEN_RENOVACION_MS = 5 * 60 * 1000
+
+/**
+ * Códigos de error de red (undici/Node) que ocurren ANTES de que la petición
+ * salga: no hubo conexión establecida, así que Siigo no recibió nada.
+ * `ECONNRESET`/`UND_ERR_SOCKET` NO están: el corte pudo ser a mitad de envío.
+ */
+const CODIGOS_ANTES_DE_ENVIAR = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'CERT_HAS_EXPIRED',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+])
+
+/** Código de red de un error de `fetch` (`err.code` o `err.cause.code`). */
+function codigoDeRed(err: unknown): string | undefined {
+  for (const e of [err, (err as { cause?: unknown })?.cause]) {
+    const codigo = (e as { code?: unknown })?.code
+    if (typeof codigo === 'string') return codigo
+  }
+  return undefined
+}
+
+function esAbort(err: unknown): boolean {
+  const nombre = (err as { name?: unknown })?.name
+  return nombre === 'AbortError' || nombre === 'TimeoutError'
+}
+
+/** `Errors[].Code` del cuerpo de error de Siigo; nunca lanza. */
+function codigosDeSiigo(cuerpo: unknown): string[] {
+  const errores = (cuerpo as { Errors?: unknown })?.Errors
+  if (!Array.isArray(errores)) return []
+  return errores
+    .map((e) => (e as { Code?: unknown })?.Code)
+    .filter((c): c is string => typeof c === 'string' && c.length > 0)
+}
+
+async function leerJson(respuesta: Response): Promise<unknown> {
+  try {
+    return await respuesta.json()
+  } catch {
+    // Cuerpo vacío o no-JSON: quien llama decide qué significa (p. ej. 2xx sin id → ambiguo).
+    return undefined
+  }
+}
+
+export function crearClienteSiigo(credenciales: CredencialesSiigo, opciones: OpcionesClienteSiigo = {}): ClienteSiigo {
+  const hacerFetch = opciones.fetch ?? globalThis.fetch
+  const timeoutMs = opciones.timeoutMs ?? TIMEOUT_SIIGO_MS
+  const ahora = opciones.ahora ?? Date.now
+  const base = credenciales.apiUrl.replace(/\/+$/, '')
+
+  let token: { valor: string; venceEn: number } | null = null
+  let autenticando: Promise<string> | null = null
+
+  /** `fetch` con tope; propaga el error crudo para que cada operación lo clasifique. */
+  async function pedir(ruta: string, init: RequestInit): Promise<Response> {
+    const controlador = new AbortController()
+    const temporizador = setTimeout(() => controlador.abort(), timeoutMs)
+    try {
+      return await hacerFetch(`${base}${ruta}`, { ...init, signal: controlador.signal })
+    } finally {
+      clearTimeout(temporizador)
+    }
+  }
+
+  /** `POST /auth`. Cualquier fallo es `no_creada`: sin token no sale ninguna factura. */
+  async function autenticar(): Promise<string> {
+    let respuesta: Response
+    try {
+      respuesta = await pedir('/auth', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Partner-Id': credenciales.partnerId },
+        body: JSON.stringify({ username: credenciales.username, access_key: credenciales.accessKey }),
+      })
+    } catch (err) {
+      const motivo = esAbort(err) ? 'timeout' : `red ${codigoDeRed(err) ?? 'desconocida'}`
+      throw new ErrorSiigo('no_creada', 'auth', motivo)
+    }
+    const cuerpo = await leerJson(respuesta)
+    if (!respuesta.ok) {
+      throw new ErrorSiigo('no_creada', 'auth', 'autenticación rechazada', respuesta.status, codigosDeSiigo(cuerpo))
+    }
+    const accessToken = (cuerpo as { access_token?: unknown })?.access_token
+    if (typeof accessToken !== 'string' || accessToken === '') {
+      throw new ErrorSiigo('no_creada', 'auth', 'respuesta sin access_token', respuesta.status)
+    }
+    const expiresIn = (cuerpo as { expires_in?: unknown })?.expires_in
+    const vigenciaS = typeof expiresIn === 'number' && expiresIn > 0 ? expiresIn : VIGENCIA_TOKEN_POR_DEFECTO_S
+    token = { valor: accessToken, venceEn: ahora() + vigenciaS * 1000 - MARGEN_RENOVACION_MS }
+    return accessToken
+  }
+
+  /** Token vigente; una sola autenticación en vuelo aunque lleguen llamadas a la vez. */
+  async function tokenVigente(forzar = false): Promise<string> {
+    if (!forzar && token && ahora() < token.venceEn) return token.valor
+    if (forzar) token = null
+    autenticando ??= autenticar().finally(() => {
+      autenticando = null
+    })
+    return autenticando
+  }
+
+  async function postFactura(cuerpo: CuerpoFacturaSiigo, accessToken: string): Promise<Response> {
+    try {
+      return await pedir('/v1/invoices', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Partner-Id': credenciales.partnerId,
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify(cuerpo),
+      })
+    } catch (err) {
+      if (esAbort(err)) throw new ErrorSiigo('ambiguo', 'crear_factura', 'timeout tras enviar la factura')
+      const codigo = codigoDeRed(err)
+      if (codigo && CODIGOS_ANTES_DE_ENVIAR.has(codigo)) {
+        throw new ErrorSiigo('no_creada', 'crear_factura', `red ${codigo} antes de enviar`)
+      }
+      throw new ErrorSiigo('ambiguo', 'crear_factura', `red ${codigo ?? 'desconocida'} con la factura posiblemente enviada`)
+    }
+  }
+
+  async function crearFactura(cuerpo: CuerpoFacturaSiigo): Promise<FacturaCreada> {
+    let respuesta = await postFactura(cuerpo, await tokenVigente())
+    if (respuesta.status === 401) {
+      // 401 = Siigo no aceptó el token, no procesó la factura: renovar y repetir una vez.
+      respuesta = await postFactura(cuerpo, await tokenVigente(true))
+    }
+    const datos = await leerJson(respuesta)
+    const { status } = respuesta
+
+    if (respuesta.ok) {
+      const id = (datos as { id?: unknown })?.id
+      if (typeof id !== 'string' || id === '') {
+        throw new ErrorSiigo('ambiguo', 'crear_factura', 'respuesta 2xx sin id legible', status)
+      }
+      const nombre = (datos as { name?: unknown })?.name
+      const numero = (datos as { number?: unknown })?.number
+      return {
+        id,
+        ...(typeof nombre === 'string' && nombre ? { nombre } : {}),
+        ...(typeof numero === 'number' ? { numero } : {}),
+      }
+    }
+
+    const codigos = codigosDeSiigo(datos)
+    if (status === 401) throw new ErrorSiigo('no_creada', 'crear_factura', 'token rechazado tras renovarlo', status, codigos)
+    if (status === 429) throw new ErrorSiigo('no_creada', 'crear_factura', 'límite de peticiones', status, codigos)
+    // 408: el servidor cortó esperando; no hay garantía de que no procesara lo recibido.
+    if (status >= 500 || status === 408) {
+      throw new ErrorSiigo('ambiguo', 'crear_factura', 'error del servidor tras enviar la factura', status, codigos)
+    }
+    if (status >= 400) throw new ErrorSiigo('validacion', 'crear_factura', 'factura rechazada por Siigo', status, codigos)
+    // 1xx/3xx inesperados: no sabemos qué pasó.
+    throw new ErrorSiigo('ambiguo', 'crear_factura', 'respuesta inesperada', status, codigos)
+  }
+
+  return { crearFactura }
+}

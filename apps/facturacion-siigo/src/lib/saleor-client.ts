@@ -1,0 +1,228 @@
+import { CLAVE_MARCA, type MarcaFacturacion } from './idempotencia.js'
+import type { ImporteBrutoNeto, LineaPedido, PedidoParaFacturar } from '../providers/siigo/mapear-factura.js'
+
+/**
+ * Cliente GraphQL de Saleor con el token de la App (B-440, parte 2 — B-2814).
+ *
+ * Modelo: `apps/wompi/src/lib/saleor-client.ts` (Bearer con `SALEOR_APP_TOKEN`,
+ * timeout acotado), pero con `fetch` en vez de `graphql-request`: esta App no
+ * tiene esa dependencia y la parte 2 no añade ninguna. `fetch` es inyectable para
+ * los tests.
+ *
+ * El handler todavía NO lo usa (parte 3). Las queries se validan contra el esquema
+ * del fork en `saleor-client.test.ts` cuando `SALEOR_SCHEMA_PATH` está definida.
+ *
+ * No loguea: lanza `ErrorSaleor` con el tipo de fallo y, para los errores
+ * GraphQL, solo sus mensajes (Saleor no pone datos del comprador en ellos).
+ */
+
+export type TipoErrorSaleor = 'red' | 'timeout' | 'http' | 'graphql' | 'respuesta' | 'mutacion'
+
+export class ErrorSaleor extends Error {
+  constructor(
+    public readonly tipo: TipoErrorSaleor,
+    mensaje: string,
+    public readonly status?: number,
+    /** Códigos de error (extensions.exception.code de GraphQL, o `code` de la mutación). */
+    public readonly codigos: readonly string[] = [],
+  ) {
+    super(`saleor ${tipo}: ${mensaje}${status ? ` (HTTP ${status})` : ''}`)
+    this.name = 'ErrorSaleor'
+  }
+}
+
+export const TIMEOUT_SALEOR_MS = 10_000
+
+export const QUERY_PEDIDO_PARA_FACTURAR = `query PedidoParaFacturar($id: ID!) {
+  order(id: $id) {
+    id
+    number
+    total { currency gross { amount } }
+    shippingPrice { gross { amount } net { amount } }
+    lines {
+      productSku
+      productName
+      variantName
+      quantity
+      undiscountedUnitPrice { gross { amount } net { amount } }
+      undiscountedTotalPrice { gross { amount } net { amount } }
+      totalPrice { gross { amount } net { amount } }
+    }
+    marca: privateMetafield(key: "${CLAVE_MARCA}")
+  }
+}`
+
+export const MUTACION_ESCRIBIR_MARCA = `mutation EscribirMarcaFacturacion($id: ID!, $input: [MetadataInput!]!) {
+  updatePrivateMetadata(id: $id, input: $input) {
+    errors { field code }
+  }
+}`
+
+interface Bruto { gross: { amount: number }; net: { amount: number } }
+
+interface RespuestaPedido {
+  order: {
+    id: string
+    number: string
+    total: { currency: string; gross: { amount: number } }
+    shippingPrice: Bruto
+    lines: Array<{
+      productSku: string | null
+      productName: string
+      variantName: string
+      quantity: number
+      undiscountedUnitPrice: Bruto
+      undiscountedTotalPrice: Bruto
+      totalPrice: Bruto
+    }>
+    marca: string | null
+  } | null
+}
+
+interface RespuestaMarca {
+  updatePrivateMetadata: { errors: Array<{ field: string | null; code: string }> } | null
+}
+
+export interface PedidoLeido {
+  id: string
+  pedido: PedidoParaFacturar
+  /** Valor crudo de `facturacion.siigo` (para `decidirEmision`); `null` si no hay marca. */
+  marcaCruda: string | null
+}
+
+export interface OpcionesClienteSaleor {
+  apiUrl: string
+  token: string
+  fetch?: typeof fetch
+  timeoutMs?: number
+}
+
+export interface ClienteSaleor {
+  /** Pedido listo para `mapearFactura`, o `null` si Saleor no lo devuelve (inexistente). */
+  leerPedido(orderId: string): Promise<PedidoLeido | null>
+  /** Escribe la marca de idempotencia en `privateMetadata[facturacion.siigo]`. */
+  escribirMarca(orderId: string, marca: MarcaFacturacion): Promise<void>
+}
+
+/** Ruido de coma flotante fuera: los importes de Saleor son `Float`. */
+function centavos(v: number): number {
+  return Math.round(v * 100) / 100
+}
+
+function importe(m: Bruto): ImporteBrutoNeto {
+  return { bruto: Number(m.gross.amount), neto: Number(m.net.amount) }
+}
+
+/**
+ * Línea de Saleor → `LineaPedido`. El precio unitario va ANTES de descuento y el
+ * descuento es el total de la línea (sin descontar − con descuento), que es lo que
+ * espera `mapear-factura.ts`. Los descuentos de pedido que Saleor reparte en las
+ * líneas quedan incluidos en `totalPrice`. Un descuento negativo no se corrige
+ * aquí: lo rechaza el mapeo (`importe_invalido`), no se factura algo raro.
+ */
+function lineaDe(l: NonNullable<RespuestaPedido['order']>['lines'][number]): LineaPedido {
+  const sinDescuento = importe(l.undiscountedTotalPrice)
+  const conDescuento = importe(l.totalPrice)
+  const descuento = {
+    bruto: centavos(sinDescuento.bruto - conDescuento.bruto),
+    neto: centavos(sinDescuento.neto - conDescuento.neto),
+  }
+  const nombre = l.variantName ? `${l.productName} (${l.variantName})` : l.productName
+  return {
+    sku: l.productSku,
+    nombre,
+    cantidad: l.quantity,
+    precioUnitario: importe(l.undiscountedUnitPrice),
+    ...(descuento.bruto !== 0 || descuento.neto !== 0 ? { descuento } : {}),
+  }
+}
+
+function pedidoDe(o: NonNullable<RespuestaPedido['order']>): PedidoParaFacturar {
+  return {
+    number: o.number,
+    moneda: o.total.currency,
+    lineas: o.lines.map(lineaDe),
+    envio: importe(o.shippingPrice),
+    total: Number(o.total.gross.amount),
+    // Documento del cliente: su fuente se decide en la parte 5. Hasta entonces,
+    // consumidor final (`mapear-factura.ts` lo resuelve con `cliente: null`).
+    cliente: null,
+  }
+}
+
+function codigosGraphql(errores: unknown[]): string[] {
+  return errores
+    .map((e) => (e as { extensions?: { exception?: { code?: unknown } } })?.extensions?.exception?.code)
+    .filter((c): c is string => typeof c === 'string')
+}
+
+export function crearClienteSaleor(opciones: OpcionesClienteSaleor): ClienteSaleor {
+  const hacerFetch = opciones.fetch ?? globalThis.fetch
+  const timeoutMs = opciones.timeoutMs ?? TIMEOUT_SALEOR_MS
+
+  async function ejecutar<T>(query: string, variables: Record<string, unknown>): Promise<T> {
+    const controlador = new AbortController()
+    const temporizador = setTimeout(() => controlador.abort(), timeoutMs)
+    let respuesta: Response
+    try {
+      respuesta = await hacerFetch(opciones.apiUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${opciones.token}` },
+        body: JSON.stringify({ query, variables }),
+        signal: controlador.signal,
+      })
+    } catch (err) {
+      const nombre = (err as { name?: unknown })?.name
+      if (nombre === 'AbortError' || nombre === 'TimeoutError') throw new ErrorSaleor('timeout', `sin respuesta en ${timeoutMs} ms`)
+      throw new ErrorSaleor('red', err instanceof Error ? err.message : String(err))
+    } finally {
+      clearTimeout(temporizador)
+    }
+
+    let cuerpo: { data?: T | null; errors?: Array<{ message?: unknown }> } | undefined
+    try {
+      cuerpo = (await respuesta.json()) as typeof cuerpo
+    } catch {
+      cuerpo = undefined
+    }
+    const errores = Array.isArray(cuerpo?.errors) ? cuerpo.errors : []
+    if (errores.length > 0) {
+      const mensajes = errores.map((e) => (typeof e?.message === 'string' ? e.message : '?')).join('; ')
+      throw new ErrorSaleor('graphql', mensajes, respuesta.status, codigosGraphql(errores))
+    }
+    if (!respuesta.ok) throw new ErrorSaleor('http', 'respuesta no exitosa', respuesta.status)
+    if (!cuerpo?.data) throw new ErrorSaleor('respuesta', 'respuesta sin data', respuesta.status)
+    return cuerpo.data
+  }
+
+  return {
+    async leerPedido(orderId) {
+      const data = await ejecutar<RespuestaPedido>(QUERY_PEDIDO_PARA_FACTURAR, { id: orderId })
+      if (!data.order) return null
+      return { id: data.order.id, pedido: pedidoDe(data.order), marcaCruda: data.order.marca ?? null }
+    },
+
+    async escribirMarca(orderId, marca) {
+      const data = await ejecutar<RespuestaMarca>(MUTACION_ESCRIBIR_MARCA, {
+        id: orderId,
+        input: [{ key: CLAVE_MARCA, value: JSON.stringify(marca) }],
+      })
+      const resultado = data.updatePrivateMetadata
+      if (!resultado) throw new ErrorSaleor('respuesta', 'updatePrivateMetadata devolvió null')
+      if (resultado.errors.length > 0) {
+        throw new ErrorSaleor('mutacion', 'no se pudo escribir la marca', undefined, resultado.errors.map((e) => e.code))
+      }
+    },
+  }
+}
+
+/** Cliente con `SALEOR_API_URL` y `SALEOR_APP_TOKEN` del entorno; lanza si faltan (sin citar valores). */
+export function clienteSaleorDesdeEntorno(
+  env: NodeJS.ProcessEnv = process.env,
+  extra: Pick<OpcionesClienteSaleor, 'fetch' | 'timeoutMs'> = {},
+): ClienteSaleor {
+  const apiUrl = env.SALEOR_API_URL?.trim()
+  const token = env.SALEOR_APP_TOKEN?.trim()
+  if (!apiUrl || !token) throw new Error('SALEOR_API_URL o SALEOR_APP_TOKEN no están configuradas')
+  return crearClienteSaleor({ ...extra, apiUrl, token })
+}
