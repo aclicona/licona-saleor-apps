@@ -26,6 +26,9 @@ const TITULO = 'Pago en Licona'
 export interface DependenciasPago {
   mercadopago: ClienteMercadoPago
   ahora: () => Date
+  /** `APP_URL` y `STOREFRONT_URL` validadas https por `config.ts`, sin barra final. */
+  appUrl: string
+  storefrontUrl: string
 }
 
 function prop(o: unknown, clave: string): unknown {
@@ -97,9 +100,7 @@ export async function iniciarPago({ cuerpo, log, plazo }: ContextoFirmado, deps:
   // Sin pspReference ni data: en Mercado Pago no se creó nada para esta transacción.
   if (guardia.bloquear) return fallo(amount, guardia.message)
 
-  const appUrl = (process.env.APP_URL ?? '').replace(/\/$/, '')
-  const tienda = (process.env.STOREFRONT_URL ?? '').replace(/\/$/, '')
-  const retorno = `${tienda}/checkout/orden/${id}`
+  const retorno = `${deps.storefrontUrl}/checkout/orden/${id}`
   try {
     const preferencia = await deps.mercadopago.crearPreferencia(
       {
@@ -107,7 +108,7 @@ export async function iniciarPago({ cuerpo, log, plazo }: ContextoFirmado, deps:
         titulo: TITULO,
         importe: pesos,
         moneda,
-        urlNotificacion: `${appUrl}${RUTA_NOTIFICACIONES}`,
+        urlNotificacion: `${deps.appUrl}${RUTA_NOTIFICACIONES}`,
         urlsRetorno: { success: retorno, failure: retorno, pending: retorno },
         expiraEn: new Date(deps.ahora().getTime() + EXPIRACION_PREFERENCIA_MS),
         claveIdempotencia: `preferencia-${referencia}`,
@@ -128,7 +129,7 @@ export async function iniciarPago({ cuerpo, log, plazo }: ContextoFirmado, deps:
       log.error({ err, status: err.status, referencia }, 'Mercado Pago rechazó crear la preferencia')
       return fallo(amount, MENSAJE_RECHAZO_INICIO)
     }
-    // TypeError del cliente (p. ej. APP_URL/STOREFRONT_URL sin https), red, plazo, 5xx o respuesta inválida.
+    // TypeError del cliente (URL sin https), red, plazo, 5xx o respuesta inválida (incl. init_point ajeno a MP).
     log.error({ err, referencia, abortado: plazo.signal.aborted }, 'No se pudo crear la preferencia en Mercado Pago')
     return fallo(amount, MENSAJE_SIN_INICIO)
   }

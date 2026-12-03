@@ -162,6 +162,12 @@ residuo es menor que medio centavo** (`TOLERANCIA_RUIDO_COP = 0.005`); con un re
 Código: `src/webhooks/transaction-initialize.ts`, `transaction-process.ts`, `transaction-charge.ts`,
 `src/lib/referencia.ts`, `src/lib/guardia-segundo-cobro.ts`. Todo detrás de `MERCADOPAGO_ACTIVA=true`: apagada, los
 seis webhooks responden lo de la parte 1 y ningún handler tiene cliente (solo `webhooks/sincronos.ts` lo construye).
+Activa, `config.ts` exige además `APP_URL` y `STOREFRONT_URL` https (se leen del entorno sin el default
+`http://localhost:3004` de `index.ts`): si faltan o son http, el arranque se aborta nombrándolas.
+
+`init_point` (al crear y al releer la preferencia) solo se acepta `https:` y en `mercadopago.com`,
+`mercadopago.com.co` o sus subdominios (los ejemplos oficiales usan `www.mercadopago.com` y
+`sandbox.mercadopago.com`); otro destino es respuesta inválida.
 
 ### `external_reference`
 
@@ -179,6 +185,9 @@ inversa `transactionIdDesdeReferencia` reconstruye el ID byte a byte; nunca lanz
    `/api/webhooks/mercadopago-incoming` (la ruta la registra la parte 4), `back_urls` = `STOREFRONT_URL` +
    `/checkout/orden/<id de transacción>` (las tres; como el `redirectUrl` de wompi), `auto_return: approved`,
    vigencia 30 min y `X-Idempotency-Key: preferencia-<referencia>` (determinista por transacción).
+   **No se envía `date_of_expiration`** (la vigencia de los pagos en efectivo): `[NV]` no figura en la referencia de
+   crear preferencia (consulta del 2026-12-03: solo `expires`, `expiration_date_from`, `expiration_date_to`). Por eso
+   un pago en efectivo puede quedar `pending` días tras vencer la preferencia; la guardia lo cubre (abajo).
 4. Éxito → `CHARGE_ACTION_REQUIRED`, `pspReference` = id de la preferencia, `data.url` = `init_point`.
 5. Cualquier fallo al crear (4xx, 5xx, red, plazo, respuesta inválida, URL no https) → `CHARGE_FAILURE`. A
    diferencia de wompi, crear una preferencia no mueve dinero y, si la respuesta no llegó, nadie tiene su
@@ -189,14 +198,19 @@ inversa `transactionIdDesdeReferencia` reconstruye el ID byte a byte; nunca lanz
 Calcada de wompi (B-2616) con dos cambios: las transacciones del checkout llegan en el payload (la subscription de
 inicio pide `recipient { id }` y `sourceObject.transactions`, los mismos campos que la query de wompi; validada contra
 el esquema del fork), y cada candidata se consulta por su `external_reference`. Candidatas: otras transacciones del
-checkout creadas por esta App, sin resultado final y con menos de 30 min (máx. 5, consultas en paralelo con tope de
-4 s). Bloquean los pagos `approved`, `authorized`, `pending`, `in_process` e `in_mediation`; si MP no contesta sobre
-alguna, bloquea con «reintente». Sin datos del checkout deja pasar (fail-open, como wompi).
+checkout creadas por esta App y sin resultado final; las que tienen preferencia (`pspReference` en la transacción o
+en un evento) **sin tope de edad** — un pago en efectivo queda `pending` días —, las que no, solo si tienen menos de
+30 min. Máximo 5, las más recientes, consultas en paralelo con tope de 4 s. Bloquean los pagos `approved`,
+`authorized`, `pending`, `in_process` e `in_mediation`; si MP no contesta sobre alguna, bloquea con «reintente».
+Ventana de carrera de wompi: una candidata sin pagos creada hace menos de 30 s y anterior a la transacción actual
+bloquea con «pago en curso» (el comprador puede estar pagándola ahora). Sin datos del checkout deja pasar
+(fail-open, como wompi).
 
-**Riesgo conocido:** una candidata con la preferencia aún vigente y **sin pagos** no bloquea, así que el comprador
-puede tener dos preferencias pagables a la vez (dos pestañas). Si paga ambas hay doble cobro; `transaction-process`
-lo detecta dentro de una misma transacción (varios `approved` → revisión humana en el log), pero no entre dos. La
-conciliación de la parte 5 debe mirarlo.
+**Riesgo conocido:** pasados esos 30 s, una candidata con la preferencia aún vigente y **sin pagos** no bloquea, así
+que el comprador puede tener dos preferencias pagables a la vez (dos pestañas). Si paga ambas hay doble cobro;
+`transaction-process` lo detecta dentro de una misma transacción (varios `approved` → revisión humana en el log),
+pero no entre dos. La conciliación de la parte 5 debe mirarlo. Con más de 5 candidatas con preferencia, las más
+antiguas no se consultan.
 
 ### `TRANSACTION_PROCESS_SESSION`
 
@@ -206,7 +220,7 @@ Busca los pagos por `external_reference` (más recientes primero). Nunca respond
 |---|---|
 | `approved` con el importe (pesos) y COP | `CHARGE_SUCCESS`, `pspReference` = id del pago, `actions: [REFUND]` |
 | varios `approved` | el más reciente + `revisionHumana` en el log (posible doble cobro) |
-| `approved` con otro importe o moneda | no es éxito: sigue como sin aprobado + `revisionHumana` |
+| `approved` con otro importe o moneda, o `action.currency` ≠ COP | no es éxito: sigue como sin aprobado + `revisionHumana` |
 | `pending` / `in_process` / `authorized` | `CHARGE_ACTION_REQUIRED` «pendiente», `data.url` |
 | `rejected` (y nada mejor) | `CHARGE_ACTION_REQUIRED` «puede reintentar», `data.url` = el MISMO `init_point` |
 | ninguno, o solo `cancelled` | `CHARGE_ACTION_REQUIRED` «aún no hay pago», `data.url` |
@@ -228,6 +242,8 @@ Las respuestas representativas están congeladas en `contrato-respuestas/` y pas
 - `[NV]` Idempotencia de `X-Idempotency-Key` en preferencias y cancelación: no documentada ahí. Si MP la ignora al
   crear preferencias, un reintento crea una segunda preferencia con la misma `external_reference`: sus pagos
   aparecen igual en la búsqueda de `transaction-process`.
+- `[NV]` `date_of_expiration` en preferencias (vigencia de los pagos en efectivo): no documentado en crear preferencia;
+  no se envía.
 - `[NV]` Que MP acepte `external_reference` con la forma `saleor-<uuid>` y las `back_urls` con `=` en la ruta (el ID
   global de Saleor): cumple la regla documentada, pero nunca se ha enviado a la API real.
 - `[NV]` Pesos enteros obligatorios en COP: no hay regla oficial (ver arriba).

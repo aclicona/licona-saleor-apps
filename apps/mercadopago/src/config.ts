@@ -16,8 +16,8 @@ import { z } from 'zod'
  *
  * Con la App activa (parte 3, B-2820) TRANSACTION_INITIALIZE/PROCESS_SESSION ya crean y consultan
  * preferencias de Checkout Pro; reembolso, anulación y la pasarela en el checkout siguen respondiendo
- * «no disponible» hasta las partes 5 y 6. `APP_URL` y `STOREFRONT_URL` deben ser https (Mercado Pago
- * descarta las URLs http): si no lo son, el inicio responde CHARGE_FAILURE sin crear nada.
+ * «no disponible» hasta las partes 5 y 6. Activa exige además `APP_URL` y `STOREFRONT_URL` https (Mercado
+ * Pago descarta las URLs http): si faltan o no lo son, el arranque se aborta nombrándolas.
  */
 
 /** Valor exacto que enciende la App. */
@@ -28,12 +28,20 @@ export const VARIABLES_REQUERIDAS = [
   'MERCADOPAGO_ACCESS_TOKEN',
   'MERCADOPAGO_WEBHOOK_SECRET',
   'MERCADOPAGO_PUBLIC_KEY',
+  // B-2820 (M-2): notification_url y back_urls salen de aquí y Mercado Pago descarta en silencio las que no son
+  // https. Se leen del entorno SIN el default `http://localhost:3004` de index.ts (que solo sirve al manifiesto).
+  'APP_URL',
+  'STOREFRONT_URL',
 ] as const
 
 export interface ConfigMercadoPago {
   accessToken: string
   webhookSecret: string
   publicKey: string
+  /** URL pública https de esta App, sin barra final (base de `notification_url`). */
+  appUrl: string
+  /** URL pública https del storefront, sin barra final (base de `back_urls`). */
+  storefrontUrl: string
 }
 
 export type ConfigPagos =
@@ -54,10 +62,19 @@ export class ErrorDeConfiguracion extends Error {
 /** Sin espacios internos: un token o una clave pegados con un salto de línea son un error de copia. */
 const credencial = z.string().trim().min(1).regex(/^\S+$/)
 
+/** URL absoluta https; se devuelve sin barra final. */
+const urlHttps = z
+  .string()
+  .trim()
+  .refine((v) => URL.canParse(v) && new URL(v).protocol === 'https:')
+  .transform((v) => v.replace(/\/+$/, ''))
+
 const esquemaMercadoPago = z.object({
   MERCADOPAGO_ACCESS_TOKEN: credencial,
   MERCADOPAGO_WEBHOOK_SECRET: credencial,
   MERCADOPAGO_PUBLIC_KEY: credencial,
+  APP_URL: urlHttps,
+  STOREFRONT_URL: urlHttps,
 })
 
 /** Vacío o solo espacios cuenta como ausente. */
@@ -97,6 +114,8 @@ export function cargarConfig(env: NodeJS.ProcessEnv = process.env): ConfigPagos 
       accessToken: d.MERCADOPAGO_ACCESS_TOKEN,
       webhookSecret: d.MERCADOPAGO_WEBHOOK_SECRET,
       publicKey: d.MERCADOPAGO_PUBLIC_KEY,
+      appUrl: d.APP_URL,
+      storefrontUrl: d.STOREFRONT_URL,
     },
   }
 }

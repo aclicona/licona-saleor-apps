@@ -104,7 +104,10 @@ describe('guardia de segundo cobro de Mercado Pago (B-2820)', () => {
       ['ya cobrada (CHARGE_SUCCESS)', tx({ n: 2, eventos: [{ type: 'CHARGE_SUCCESS', pspReference: '77' }] })],
       ['fallada con psp', tx({ n: 2, psp: '', eventos: [{ type: 'CHARGE_FAILURE', pspReference: 'pref-9' }] })],
       ['fallada por esta App sin rastro en MP', tx({ n: 2, psp: '', eventos: [{ type: 'CHARGE_FAILURE' }] })],
-      ['más vieja que el TTL', tx({ n: 2, min: TTL_BLOQUEO_MS / 60_000 + 1 })],
+      [
+        'sin preferencia (sin pspReference) y más vieja que el TTL',
+        tx({ n: 2, min: TTL_BLOQUEO_MS / 60_000 + 1, psp: '', eventos: [{ type: 'CHARGE_ACTION_REQUIRED' }] }),
+      ],
     ]
     it.each(casos)('no consulta a MP: %s', async (_t, t) => {
       const buscar = vi.fn().mockResolvedValue([pago('approved')])
@@ -161,6 +164,50 @@ describe('guardia de segundo cobro de Mercado Pago (B-2820)', () => {
       const { p } = parametros([null, 42, { id: 5 }, tx({ n: 2 })], buscar)
       await expect(comprobarSegundoCobro(p)).resolves.toMatchObject({ bloquear: true })
       expect(buscar).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  describe('pagos pendientes de días (efectivo/ticket, H-1)', () => {
+    it('candidata con preferencia de hace 2 días y pago pending → bloquea (sin tope de edad)', async () => {
+      const buscar = vi.fn().mockResolvedValue([pago('pending')])
+      const { p } = parametros([tx({ n: 2, min: 2 * 24 * 60 })], buscar)
+      await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: true, message: MENSAJE_PAGO_EN_CURSO })
+    })
+
+    it('el pspReference puede estar solo en un evento: también cuenta como preferencia creada', async () => {
+      const buscar = vi.fn().mockResolvedValue([pago('in_process')])
+      const { p } = parametros([tx({ n: 2, min: 3 * 24 * 60, psp: '', eventos: [{ type: 'CHARGE_ACTION_REQUIRED', pspReference: 'pref-9' }] })], buscar)
+      await expect(comprobarSegundoCobro(p)).resolves.toMatchObject({ bloquear: true })
+    })
+
+    it('con preferencia y vieja, sin pagos vivos → procede', async () => {
+      const { p } = parametros([tx({ n: 2, min: 2 * 24 * 60 })], vi.fn().mockResolvedValue([pago('rejected')]))
+      await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: false })
+    })
+  })
+
+  describe('ventana de carrera (M-1, como wompi)', () => {
+    const haceSeg = (seg: number) => new Date(AHORA.getTime() - seg * 1000).toISOString()
+
+    it('candidata sin pagos creada hace < 30 s y anterior a la mía → bloquea «pago en curso»', async () => {
+      const { p } = parametros([{ ...tx({ n: 2 }), createdAt: haceSeg(10) }], vi.fn().mockResolvedValue([]))
+      await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: true, message: MENSAJE_PAGO_EN_CURSO })
+    })
+
+    it('candidata sin pagos de hace < 30 s pero POSTERIOR a la mía → procede (la más antigua gana)', async () => {
+      const mia = { ...tx({ n: 1 }), createdAt: haceSeg(20) }
+      const { p } = parametros([mia, { ...tx({ n: 2 }), createdAt: haceSeg(10) }], vi.fn().mockResolvedValue([]))
+      await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: false })
+    })
+
+    it('candidata sin pagos de hace más de 30 s → procede', async () => {
+      const { p } = parametros([{ ...tx({ n: 2 }), createdAt: haceSeg(45) }], vi.fn().mockResolvedValue([]))
+      await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: false })
+    })
+
+    it('candidata reciente solo con pagos rechazados no es carrera → procede', async () => {
+      const { p } = parametros([{ ...tx({ n: 2 }), createdAt: haceSeg(10) }], vi.fn().mockResolvedValue([pago('rejected')]))
+      await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: false })
     })
   })
 

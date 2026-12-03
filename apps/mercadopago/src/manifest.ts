@@ -6,10 +6,11 @@
  *
  * Los 6 webhooks síncronos de una pasarela (ver «Payment App Pattern» en CLAUDE.md) con las
  * subscriptions copiadas LITERALMENTE de `apps/wompi/src/manifest.ts`: el mismo contrato de payload
- * que ya funciona contra el fork. Única ampliación (parte 3, B-2820): TRANSACTION_INITIALIZE_SESSION pide
+ * que ya funciona contra el fork. Ampliaciones (parte 3, B-2820): TRANSACTION_INITIALIZE_SESSION pide
  * además `recipient { id }` y las transacciones del checkout, que la guardia de segundo cobro lee del
  * payload en vez de consultarlas a Saleor (los mismos campos que la query `TransaccionesDeCheckout` de
- * wompi). Saleor congela la query al instalar (B-406): un cambio aquí exige reinstalar la App.
+ * wompi), y TRANSACTION_PROCESS_SESSION pide `action.currency` (un cobro solo es éxito en COP, L-2).
+ * Saleor congela la query al instalar (B-406): un cambio aquí exige reinstalar la App.
  */
 
 /** Rutas de los webhooks síncronos; `index.ts` registra un handler en cada una. */
@@ -93,7 +94,7 @@ export function construirManifiesto(APP_URL: string) {
   event {
     ... on TransactionProcessSession {
       transaction { id pspReference }
-      action { amount }
+      action { amount currency }
       data
     }
   }

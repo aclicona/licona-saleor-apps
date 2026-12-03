@@ -25,9 +25,9 @@ function prop(o: unknown, clave: string): unknown {
 }
 
 /** ¿El pago cobró exactamente lo que dice la transacción? Si no, no se reporta como éxito. */
-function cuadra(p: PagoMercadoPago, importe: unknown): boolean {
+function cuadra(p: PagoMercadoPago, importe: unknown, moneda: unknown): boolean {
   try {
-    return p.currency_id === MONEDA_COP && p.transaction_amount === pesosCopDesdeSaleor(importe, MONEDA_COP)
+    return moneda === MONEDA_COP && p.currency_id === MONEDA_COP && p.transaction_amount === pesosCopDesdeSaleor(importe, moneda)
   } catch {
     return false
   }
@@ -41,7 +41,7 @@ function cuadra(p: PagoMercadoPago, importe: unknown): boolean {
  * | Pagos encontrados | Respuesta |
  * |---|---|
  * | uno `approved` con el importe y la moneda | `CHARGE_SUCCESS`, `pspReference` = id del pago, acción REFUND |
- * | `approved` con otro importe/moneda | `CHARGE_ACTION_REQUIRED` + revisión humana en el log |
+ * | `approved` con otro importe/moneda (o `action.currency` ≠ COP) | `CHARGE_ACTION_REQUIRED` + revisión humana |
  * | varios `approved` | `CHARGE_SUCCESS` del más reciente + revisión humana (doble cobro dentro de la preferencia) |
  * | `pending`/`in_process`/`authorized` | `CHARGE_ACTION_REQUIRED` «pendiente» con la url |
  * | `rejected` (y nada mejor) | `CHARGE_ACTION_REQUIRED` «reintente» con la MISMA url: NO es fallo (ruling de Fable) |
@@ -58,6 +58,7 @@ export async function procesarPago({ cuerpo, log, plazo }: ContextoFirmado, deps
   const pspCrudo = prop(prop(cuerpo, 'transaction'), 'pspReference')
   const psp = typeof pspCrudo === 'string' && pspCrudo !== '' ? pspCrudo : undefined
   const importeCrudo = prop(prop(cuerpo, 'action'), 'amount')
+  const moneda = prop(prop(cuerpo, 'action'), 'currency')
   const amount = importeDelEvento(cuerpo)
   const base = { result: 'CHARGE_ACTION_REQUIRED', ...(amount === undefined ? {} : { amount }) }
   const urlDePreferencia = async (id: string) => {
@@ -89,7 +90,7 @@ export async function procesarPago({ cuerpo, log, plazo }: ContextoFirmado, deps
   }
 
   const aprobados = pagos.filter((p) => p.status === 'approved')
-  const buenos = aprobados.filter((p) => cuadra(p, importeCrudo))
+  const buenos = aprobados.filter((p) => cuadra(p, importeCrudo, moneda))
   if (aprobados.length > buenos.length) {
     log.error(
       { revisionHumana: true, pagos: aprobados.map((p) => ({ id: p.id, importe: p.transaction_amount, moneda: p.currency_id })) },

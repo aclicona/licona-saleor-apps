@@ -25,7 +25,7 @@ import { URL_API_MERCADOPAGO, type FetchFn } from '../mercadopago/cliente.js'
 import { manejadoresSincronos } from './sincronos.js'
 
 const DIR_FIXTURES = fileURLToPath(new URL('../../contrato-respuestas/', import.meta.url))
-const ENCENDIDA: ConfigPagos = { activa: true, mercadopago: { accessToken: 'TEST-token', webhookSecret: 's', publicKey: 'p' } }
+const ENCENDIDA: ConfigPagos = { activa: true, mercadopago: { accessToken: 'TEST-token', webhookSecret: 's', publicKey: 'p', appUrl: 'https://mp.example.test', storefrontUrl: 'https://tienda.example.test' } }
 const APAGADA: ConfigPagos = { activa: false }
 const AHORA = new Date('2026-12-03T12:00:00.000Z')
 
@@ -48,7 +48,7 @@ const OTRA_VIVA = {
   createdBy: { __typename: 'App', id: APP_ID },
   events: [{ type: 'CHARGE_ACTION_REQUIRED', pspReference: 'pref-otra', createdBy: { __typename: 'App', id: APP_ID } }],
 }
-const PROCESO = { transaction: { id: TX_ID, pspReference: PREF.id }, action: { amount: 120_000 }, data: null }
+const PROCESO = { transaction: { id: TX_ID, pspReference: PREF.id }, action: { amount: 120_000, currency: 'COP' }, data: null }
 const ACCION = { transaction: { id: TX_ID, pspReference: '1234567890' }, action: { amount: 3000 } }
 
 const json = (cuerpo: unknown, status = 200) => new Response(JSON.stringify(cuerpo), { status, headers: { 'Content-Type': 'application/json' } })

@@ -11,8 +11,9 @@
  *   pspReference de una transacción en curso es la preferencia, no un pago, y los pagos cuelgan de la referencia.
  * - Bloquean los pagos `approved`, `authorized`, `pending`, `in_process` e `in_mediation` (dinero cobrado o en camino).
  *   `rejected`, `cancelled`, `refunded` y `charged_back` no: no hay dinero vivo del comprador en esa transacción.
- * - Sin ventana de carrera: una preferencia sin pagos no bloquea (decisión del encargo; ver riesgo en
- *   `docs/mercadopago-estados.md`).
+ * - Sin tope de edad para las candidatas con preferencia (H-1): un pago en efectivo queda `pending` días.
+ * - Ventana de carrera como wompi (M-1): una candidata sin pagos de menos de 30 s y anterior a la mía bloquea.
+ *   Pasada la ventana, una preferencia vigente sin pagos NO bloquea (riesgo en `docs/mercadopago-estados.md`).
  *
  * Contrato: NUNCA lanza. Sin datos del checkout deja pasar (fail-open, como wompi cuando Saleor no responde); si
  * Mercado Pago no contesta sobre una candidata, bloquea con «reintente».
@@ -25,8 +26,14 @@ import type { ClienteMercadoPago } from '../mercadopago/tipos.js'
 export const MENSAJE_PAGO_EN_CURSO = 'Ya hay un pago en curso para este carrito'
 export const MENSAJE_SIN_COMPROBAR = 'No se pudo comprobar un pago anterior; reintente'
 
-/** Igual que la vigencia de la preferencia (`EXPIRACION_PREFERENCIA_MS`) y el TTL por defecto de wompi. */
+/**
+ * Edad máxima de una candidata SIN preferencia (sin `pspReference`): igual que la vigencia de la preferencia y el TTL
+ * por defecto de wompi. Las que tienen preferencia se consultan sin tope de edad (H-1): un pago en efectivo o ticket
+ * (p. ej. Efecty) puede seguir `pending` días después de vencer la preferencia y aún aprobarse.
+ */
 export const TTL_BLOQUEO_MS = 30 * 60_000
+/** Por debajo de esta edad, una candidata sin pagos puede estar llevando al comprador a pagar ahora mismo (wompi). */
+export const VENTANA_CARRERA_MS = 30_000
 /** Tope de consultas a Mercado Pago por inicio: caben en el plazo del webhook. */
 export const MAX_CANDIDATAS = 5
 /** Tope de toda la fase de consultas (en paralelo): deja plazo para crear la preferencia. */
@@ -98,12 +105,23 @@ function tieneResultadoFinal(t: Transaccion, appId: string | undefined): boolean
   )
 }
 
+/** ¿Llegó a crearse una preferencia? Su id queda como `pspReference` de la transacción o de algún evento. */
+function conPreferencia(t: Transaccion): boolean {
+  return Boolean(t.pspReference) || t.events.some((e) => Boolean(e.pspReference))
+}
+
 function seleccionarCandidatas(transacciones: readonly Transaccion[], miId: string, appId: string | undefined, ahora: Date) {
   return transacciones
     .filter((t) => t.id !== miId && !esAjena(t, appId) && !tieneResultadoFinal(t, appId))
-    .filter((t) => ahora.getTime() - Date.parse(t.createdAt) < TTL_BLOQUEO_MS)
+    .filter((t) => conPreferencia(t) || ahora.getTime() - Date.parse(t.createdAt) < TTL_BLOQUEO_MS)
     .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
     .slice(0, MAX_CANDIDATAS)
+}
+
+/** La más antigua de dos inicios simultáneos procede; a igual instante desempata el id (como wompi). */
+function esAnterior(a: { id: string; createdAt: string }, b: { id: string; createdAt: string }): boolean {
+  const diferencia = Date.parse(a.createdAt) - Date.parse(b.createdAt)
+  return diferencia === 0 ? a.id < b.id : diferencia < 0
 }
 
 type Consulta = { tipo: 'mercadopago'; estados: string[] } | { tipo: 'fallo' }
@@ -156,13 +174,24 @@ export async function comprobarSegundoCobro(p: ParametrosGuardia): Promise<Resul
   if (!transacciones) return { bloquear: false }
 
   const appId = typeof p.appId === 'string' && p.appId !== '' ? p.appId : undefined
-  const candidatas = seleccionarCandidatas(transacciones, p.transactionId, appId, (p.ahora ?? (() => new Date()))())
+  const ahora = (p.ahora ?? (() => new Date()))()
+  const candidatas = seleccionarCandidatas(transacciones, p.transactionId, appId, ahora)
   if (candidatas.length === 0) return { bloquear: false }
 
   const signal = AbortSignal.any([p.signal, AbortSignal.timeout(TIMEOUT_FASE_MS)])
   const consultadas = await Promise.all(candidatas.map(async (c) => ({ candidata: c, consulta: await consultar(c, p, signal) })))
   const viva = consultadas.some(({ consulta }) => consulta.tipo === 'mercadopago' && consulta.estados.some((e) => BLOQUEAN.has(e)))
-  const decision = viva ? 'en_curso' : consultadas.some(({ consulta }) => consulta.tipo === 'fallo') ? 'sin_comprobar' : 'proceder'
+  // Si mi transacción aún no aparece en la lista, es la más nueva.
+  const mia = transacciones.find((t) => t.id === p.transactionId) ?? { id: p.transactionId, createdAt: ahora.toISOString() }
+  const carreraPerdida = consultadas.some(
+    ({ candidata, consulta }) =>
+      consulta.tipo === 'mercadopago' &&
+      consulta.estados.length === 0 &&
+      ahora.getTime() - Date.parse(candidata.createdAt) < VENTANA_CARRERA_MS &&
+      esAnterior(candidata, mia),
+  )
+  const fallo = consultadas.some(({ consulta }) => consulta.tipo === 'fallo')
+  const decision = viva ? 'en_curso' : fallo ? 'sin_comprobar' : carreraPerdida ? 'en_curso' : 'proceder'
   const campos = {
     decision,
     candidatas: consultadas.map(({ candidata, consulta }) => ({ id: candidata.id, ...consulta })),

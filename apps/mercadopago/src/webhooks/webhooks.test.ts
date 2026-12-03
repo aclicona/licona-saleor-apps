@@ -17,7 +17,7 @@ const verificar = vi.mocked(verifySaleorWebhook)
 const APAGADA: ConfigPagos = { activa: false }
 const ENCENDIDA: ConfigPagos = {
   activa: true,
-  mercadopago: { accessToken: 'APP_USR-token-de-prueba', webhookSecret: 'secreto', publicKey: 'APP_USR-publica' },
+  mercadopago: { accessToken: 'APP_USR-token-de-prueba', webhookSecret: 'secreto', publicKey: 'APP_USR-publica', appUrl: 'https://mp.example.test', storefrontUrl: 'https://tienda.example.test' },
 }
 
 /** Webhooks que la parte 3 aún no atiende con la App encendida (gateway: parte 6; reembolso y anulación: parte 5). */

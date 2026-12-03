@@ -28,6 +28,8 @@ export function manejadoresSincronos(config: ConfigPagos, opciones: OpcionesMane
     ? {
         mercadopago: new MercadoPagoClient({ accessToken: config.mercadopago.accessToken, fetchFn: opciones.fetchFn }),
         ahora: opciones.ahora ?? (() => new Date()),
+        appUrl: config.mercadopago.appUrl,
+        storefrontUrl: config.mercadopago.storefrontUrl,
       }
     : undefined
   return {

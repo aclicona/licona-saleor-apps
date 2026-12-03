@@ -23,7 +23,7 @@ const fetchColgado = (_url: string, init: RequestInit) =>
   new Promise<Response>((_res, rej) => init.signal?.addEventListener('abort', () => rej(new Error('abortada'))))
 
 const manejadores = manejadoresSincronos(
-  { activa: true, mercadopago: { accessToken: 'a', webhookSecret: 'b', publicKey: 'c' } },
+  { activa: true, mercadopago: { accessToken: 'a', webhookSecret: 'b', publicKey: 'c', appUrl: 'https://mp.example.test', storefrontUrl: 'https://tienda.example.test' } },
   { fetchFn: fetchColgado },
 )
 const sincronos = webhooksSincronos(construirManifiesto('https://app.test').webhooks)

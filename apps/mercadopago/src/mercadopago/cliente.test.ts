@@ -402,3 +402,27 @@ describe('MercadoPagoClient.obtenerPreferencia — GET /checkout/preferences/{id
     await expect(cliente.obtenerPreferencia(PREFERENCIA_OK.id)).rejects.toThrow(MercadoPagoRespuestaInvalida)
   })
 })
+
+describe('init_point solo de Mercado Pago (B-2820, L-1)', () => {
+  it.each([
+    'https://www.mercadopago.com.co/checkout/v1/redirect?pref_id=x',
+    'https://www.mercadopago.com/mla/checkout/start?pref_id=x',
+    'https://sandbox.mercadopago.com/mla/checkout/pay?pref_id=x',
+    'https://mercadopago.com.co/x',
+  ])('acepta %s', async (init_point) => {
+    const { cliente } = clienteCon(json({ id: 'p-1', init_point }, 201))
+    await expect(cliente.crearPreferencia(PARAMS_PREFERENCIA)).resolves.toMatchObject({ init_point })
+  })
+
+  it.each([
+    'http://www.mercadopago.com.co/checkout',
+    'https://mercadopago.com.co.atacante.example/x',
+    'https://evil.example/www.mercadopago.com',
+    'https://xmercadopago.com/x',
+    'https://www.mercadopago.com.ar.evil.example/x',
+  ])('rechaza %s como respuesta inválida (crear y obtener)', async (init_point) => {
+    const { cliente } = clienteCon(json({ id: 'p-1', init_point }, 201), json({ id: 'p-1', init_point }))
+    await expect(cliente.crearPreferencia(PARAMS_PREFERENCIA)).rejects.toThrow(MercadoPagoRespuestaInvalida)
+    await expect(cliente.obtenerPreferencia('p-1')).rejects.toThrow(MercadoPagoRespuestaInvalida)
+  })
+})

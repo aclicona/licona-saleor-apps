@@ -71,9 +71,22 @@ export interface ParamsReembolso {
   moneda?: unknown
 }
 
+/**
+ * El `init_point` es el enlace al que se manda al comprador: solo `https:` y solo dominios de Mercado Pago
+ * (`mercadopago.com`, `mercadopago.com.co` y sus subdominios; los ejemplos oficiales usan `www.mercadopago.com` y
+ * `sandbox.mercadopago.com`). Otro destino es una respuesta inválida (B-2820, L-1).
+ */
+const HOST_MERCADOPAGO = /(^|\.)mercadopago\.com(\.co)?$/
+
+export function esUrlDeMercadoPago(url: string): boolean {
+  if (!URL.canParse(url)) return false
+  const u = new URL(url)
+  return u.protocol === 'https:' && HOST_MERCADOPAGO.test(u.hostname)
+}
+
 const esquemaPreferencia = z
   // `sandbox_init_point` no se lee: la doc dice que no se use y que las pruebas también van por `init_point`.
-  .object({ id: z.string().min(1), init_point: z.string().url() })
+  .object({ id: z.string().min(1), init_point: z.string().refine(esUrlDeMercadoPago) })
   .passthrough()
 
 const esquemaPago = z

@@ -33,10 +33,11 @@ import { manejadoresSincronos } from './sincronos.js'
 const verificar = vi.mocked(verifySaleorWebhook)
 
 const TOKEN = 'TEST-token-ficticio-0000'
-const ENCENDIDA: ConfigPagos = { activa: true, mercadopago: { accessToken: TOKEN, webhookSecret: 's', publicKey: 'p' } }
-const APAGADA: ConfigPagos = { activa: false }
 const APP_URL = 'https://mp.example.test'
 const TIENDA = 'https://tienda.example.test'
+const URLS = { appUrl: APP_URL, storefrontUrl: TIENDA }
+const ENCENDIDA: ConfigPagos = { activa: true, mercadopago: { accessToken: TOKEN, webhookSecret: 's', publicKey: 'p', ...URLS } }
+const APAGADA: ConfigPagos = { activa: false }
 const AHORA = new Date('2026-12-03T12:00:00.000Z')
 
 const UUID = '5f0c2a1e-8b7d-4c3a-9e21-0a1b2c3d4e5f'
@@ -111,14 +112,12 @@ const INICIO = {
   action: { amount: 120000, currency: 'COP' },
   data: null,
 }
-const PROCESO = { transaction: { id: TX_ID, pspReference: PREF.id }, action: { amount: 120000 }, data: null }
+const PROCESO = { transaction: { id: TX_ID, pspReference: PREF.id }, action: { amount: 120000, currency: 'COP' }, data: null }
 
 beforeEach(() => {
   vi.clearAllMocks()
   verificar.mockResolvedValue(undefined)
   vi.stubEnv('SALEOR_API_URL', 'https://saleor.example.test/graphql/')
-  vi.stubEnv('APP_URL', APP_URL)
-  vi.stubEnv('STOREFRONT_URL', TIENDA)
 })
 afterEach(() => {
   vi.unstubAllEnvs()
@@ -178,10 +177,10 @@ describe('TRANSACTION_INITIALIZE_SESSION encendido: preferencia de Checkout Pro'
     expect(f).not.toHaveBeenCalled()
   })
 
-  it('APP_URL sin https (MP descartaría la notification_url) → CHARGE_FAILURE sin crear la preferencia', async () => {
-    vi.stubEnv('APP_URL', 'http://localhost:3004')
+  it('defensa en profundidad: una appUrl sin https (config.ts ya la rechaza) → CHARGE_FAILURE sin crear la preferencia', async () => {
     const f = fetchDoble({ crear: () => Promise.resolve(json(PREF, 201)) })
-    const { promesa, log } = inicio(INICIO, f)
+    const config: ConfigPagos = { activa: true, mercadopago: { accessToken: TOKEN, webhookSecret: 's', publicKey: 'p', appUrl: 'http://localhost:3004', storefrontUrl: TIENDA } }
+    const { promesa, log } = llamar(RUTAS_WEBHOOKS.transactionInitialize, INICIO, f, config)
     expect((await promesa).body).toEqual({ result: 'CHARGE_FAILURE', amount: 120000, message: MENSAJE_SIN_INICIO })
     expect(f).not.toHaveBeenCalled()
     expect(log.error).toHaveBeenCalled()
@@ -204,6 +203,15 @@ describe('TRANSACTION_INITIALIZE_SESSION encendido: preferencia de Checkout Pro'
     expect((await promesa).body).toEqual({ result: 'CHARGE_FAILURE', amount: 120000, message: MENSAJE_PAGO_EN_CURSO })
     expect(peticiones(f).map((p) => p.metodo)).toEqual(['GET'])
   })
+
+  it.each(['http://www.mercadopago.com.co/checkout/v1/redirect?pref_id=x', 'https://mercadopago.com.co.atacante.example/pagar', 'https://evil.example/mercadopago.com'])(
+    'init_point fuera de Mercado Pago (%s) → respuesta inválida: CHARGE_FAILURE sin data (L-1)',
+    async (initPoint) => {
+      const f = fetchDoble({ crear: () => Promise.resolve(json({ ...PREF, init_point: initPoint }, 201)) })
+      const { body } = await inicio(INICIO, f).promesa
+      expect(body).toEqual({ result: 'CHARGE_FAILURE', amount: 120000, message: MENSAJE_SIN_INICIO })
+    },
+  )
 
   it('400 al crear (rechazo cierto) → CHARGE_FAILURE con mensaje fijo', async () => {
     const f = fetchDoble({ crear: () => Promise.resolve(json({ message: 'invalid unit_price detalle-interno' }, 400)) })
@@ -305,6 +313,22 @@ describe('TRANSACTION_PROCESS_SESSION encendido: busca los pagos por external_re
     const { promesa, log } = proceso(f)
     expect((await promesa).body).toMatchObject({ result: 'CHARGE_ACTION_REQUIRED' })
     expect(log.error).toHaveBeenCalledWith(expect.objectContaining({ revisionHumana: true, estado }), expect.any(String))
+  })
+
+  it('init_point de la preferencia fuera de Mercado Pago → se responde sin url (L-1)', async () => {
+    const f = fetchDoble({ buscar: busqueda(pago(555, 'rejected')), preferencia: () => Promise.resolve(json({ ...PREF, init_point: 'https://evil.example/x' })) })
+    const { body } = await proceso(f).promesa
+    expect(body).toMatchObject({ result: 'CHARGE_ACTION_REQUIRED', message: MENSAJE_PAGO_RECHAZADO })
+    expect(body).not.toHaveProperty('data')
+  })
+
+  it.each([
+    ['action.currency USD', { amount: 120000, currency: 'USD' }],
+    ['sin action.currency', { amount: 120000 }],
+  ])('aprobado en COP pero %s → no es éxito (L-2)', async (_t, action) => {
+    const f = fetchDoble({ buscar: busqueda(pago(555, 'approved')), preferencia })
+    const { body } = await proceso(f, { ...PROCESO, action }).promesa
+    expect(body).toMatchObject({ result: 'CHARGE_ACTION_REQUIRED' })
   })
 
   it('si no se puede leer la preferencia, responde sin url (no falla)', async () => {
