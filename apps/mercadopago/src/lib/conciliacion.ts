@@ -55,7 +55,7 @@ import {
   type TransaccionConciliable,
 } from './saleor-client.js'
 import { PLAZO_GLOBAL_MS } from './plazo.js'
-import { MercadoPagoHttpError, MercadoPagoRespuestaInvalida, MercadoPagoSinRespuesta } from '../mercadopago/error.js'
+import { MercadoPagoBusquedaIncompleta, MercadoPagoHttpError, MercadoPagoRespuestaInvalida, MercadoPagoSinRespuesta } from '../mercadopago/error.js'
 import { ESTADOS_PAGO } from '../mercadopago/estados.js'
 import type { ClienteMercadoPago, PagoMercadoPago, ReembolsoMercadoPago } from '../mercadopago/tipos.js'
 import { EXPIRACION_PREFERENCIA_MS } from '../webhooks/transaction-initialize.js'
@@ -83,7 +83,6 @@ const REEMBOLSO_FALLIDO: ReadonlySet<string> = new Set(['rejected', 'cancelled']
 const ESTADOS_REEMBOLSO: ReadonlySet<string> = new Set(['approved', 'in_process', 'rejected', 'cancelled', 'authorized'])
 const ESTADOS_CONOCIDOS: ReadonlySet<string> = new Set(ESTADOS_PAGO)
 const ID_NUMERICO = /^\d{1,30}$/
-const MENSAJE_PAGINAS = /más de una página/
 
 export interface LogConciliacion {
   info(obj: object, msg: string): void
@@ -228,7 +227,7 @@ async function conciliarCobro(t: TransaccionConciliable, deps: DependenciasConci
   try {
     pagos = await mercadopago.buscarPagosPorReferencia(referencia)
   } catch (err) {
-    if (err instanceof MercadoPagoRespuestaInvalida && MENSAJE_PAGINAS.test(err.message)) {
+    if (err instanceof MercadoPagoBusquedaIncompleta) {
       r.revisionHumana++
       log.error({ ...campos, revisionHumana: true }, 'Conciliación: búsqueda de pagos con más de una página; no se puede afirmar el estado')
     } else {
@@ -305,7 +304,7 @@ async function conciliarCobro(t: TransaccionConciliable, deps: DependenciasConci
   )
   if (res === 'nuevo') {
     r.cerradas++
-    log.warn({ ...campos, pspReference, estados: pagos.map((p) => p.status) }, 'Conciliación: preferencia vencida sin pago aprobado; CHARGE_FAILURE')
+    log.warn({ ...campos, pspReference, estados: pagos.map((p) => estadoSeguro(p.status)) }, 'Conciliación: preferencia vencida sin pago aprobado; CHARGE_FAILURE')
   } else if (res === 'ya') r.yaReportadas++
   else r.errores++
 }
@@ -383,10 +382,16 @@ function enVentana(fecha: number, creada: number): boolean {
 }
 
 async function decidirSinId(t: TransaccionConciliable, request: EventoConFecha, idPago: string, deps: DependenciasConciliacion): Promise<Decision> {
-  const otrosSinId = requestsAbiertos(t).filter(
-    (e) => e.pspReference !== request.pspReference && pagoDeReferenciaSinId(e.pspReference) !== undefined && e.amount === request.amount,
+  // Otro sin-id del mismo importe, abierto O YA CERRADO: un cerrado pudo casarse con el mismo reembolso de MP (su psp
+  // es el sin-id, no el id real, así que ese reembolso no figura entre los conocidos). Sin id no se distingue.
+  const otrosSinId = t.events.filter(
+    (e) =>
+      e.type === 'REFUND_REQUEST' &&
+      e.pspReference !== request.pspReference &&
+      pagoDeReferenciaSinId(e.pspReference) !== undefined &&
+      e.amount === request.amount,
   )
-  if (otrosSinId.length > 0) return { tipo: 'sin-decidir', motivo: 'otro reembolso sin id abierto del mismo importe' }
+  if (otrosSinId.length > 0) return { tipo: 'sin-decidir', motivo: 'otro reembolso sin id del mismo importe' }
   let pesos: number
   try {
     pesos = pesosCopDesdeSaleor(request.amount, request.currency ?? MONEDA_COP)
@@ -398,14 +403,17 @@ async function decidirSinId(t: TransaccionConciliable, request: EventoConFecha, 
   if (!Number.isFinite(creada)) return { tipo: 'sin-decidir', motivo: 'request sin fecha' }
 
   const reembolsos = await deps.mercadopago.listarReembolsos(idPago)
+  // Reembolsos del importe que Saleor no conoce. Solo CERO permite afirmar «no se creó»: uno fuera de la ventana (MP
+  // lo procesó tarde tras un 5xx, relojes distintos) no se ignora, se deja a una persona.
   const candidatos = reembolsos.filter((x) => !conocidos.has(String(x.id)) && x.amount === pesos)
-  const sinFecha = candidatos.filter((x) => !Number.isFinite(Date.parse(x.date_created ?? '')))
-  if (sinFecha.length > 0) return { tipo: 'sin-decidir', motivo: 'reembolso candidato sin fecha' }
-  const enLaVentana = candidatos.filter((x) => enVentana(Date.parse(x.date_created!), creada))
-  if (enLaVentana.length > 1) return { tipo: 'sin-decidir', motivo: 'varios reembolsos candidatos' }
-  if (enLaVentana.length === 1) return decisionPorEstado(enLaVentana[0]!, '; casado por importe y fecha, sin id')
-  if (deps.ahora().getTime() - creada <= MARGEN_REEMBOLSO_MS) return { tipo: 'esperar', motivo: 'sin candidatos aún' }
-  return { tipo: 'fallo', mensaje: MENSAJE_REEMBOLSO_NO_REGISTRADO }
+  if (candidatos.length === 0) {
+    if (deps.ahora().getTime() - creada <= MARGEN_REEMBOLSO_MS) return { tipo: 'esperar', motivo: 'sin candidatos aún' }
+    return { tipo: 'fallo', mensaje: MENSAJE_REEMBOLSO_NO_REGISTRADO }
+  }
+  const unico = candidatos.length === 1 ? candidatos[0]! : undefined
+  const fecha = Date.parse(unico?.date_created ?? '')
+  if (unico && Number.isFinite(fecha) && enVentana(fecha, creada)) return decisionPorEstado(unico, '; casado por importe y fecha, sin id')
+  return { tipo: 'sin-decidir', motivo: candidatos.length > 1 ? 'varios reembolsos candidatos' : 'reembolso candidato sin fecha o fuera de la ventana' }
 }
 
 async function conciliarReembolso(
@@ -426,8 +434,13 @@ async function conciliarReembolso(
     else if (ID_NUMERICO.test(psp)) decision = await decidirConId(t, request, deps)
     else decision = { tipo: 'sin-decidir', motivo: 'psp con forma desconocida' }
   } catch (err) {
-    decision = { tipo: 'sin-comprobar', motivo: 'Mercado Pago no respondió' }
-    log.warn({ ...campos, ...resumenError(err) }, 'Conciliación: no se pudieron consultar los reembolsos en Mercado Pago; la próxima corrida reintenta')
+    if (err instanceof MercadoPagoRespuestaInvalida) {
+      // [NV] la forma del listado: reintentar no la cambia. Una persona lo mira (como la búsqueda de varias páginas).
+      decision = { tipo: 'sin-decidir', motivo: 'listado de reembolsos sin la forma esperada' }
+    } else {
+      decision = { tipo: 'sin-comprobar', motivo: 'Mercado Pago no respondió' }
+      log.warn({ ...campos, ...resumenError(err) }, 'Conciliación: no se pudieron consultar los reembolsos en Mercado Pago; la próxima corrida reintenta')
+    }
   }
 
   if (decision.tipo === 'esperar') {

@@ -24,7 +24,9 @@ import {
   MENSAJE_REEMBOLSO_EXCEDE,
   MENSAJE_REEMBOLSO_NO_APROBADO,
   MENSAJE_REEMBOLSO_RECHAZADO,
+  MENSAJE_REEMBOLSO_SIN_IDENTIFICAR,
   MENSAJE_REEMBOLSO_SIN_PAGO,
+  MENSAJE_REEMBOLSO_VARIOS_PAGOS,
 } from '../lib/respuestas.js'
 import { RUTAS_WEBHOOKS } from '../manifest.js'
 import { URL_API_MERCADOPAGO, type FetchFn } from '../mercadopago/cliente.js'
@@ -226,12 +228,51 @@ describe('TRANSACTION_REFUND_REQUESTED encendido', () => {
     expect(body.pspReference).toBe(`${PAGO_ID}:reembolso-sin-id:${clave}`)
   })
 
+  // Revisión B-2822: `transactionEventReport` no cambia el psp de la transacción si ya lo tenía (la preferencia), así
+  // que un cobro llegado por notificación o conciliación deja el psp de la PREFERENCIA. El pago se busca entonces por
+  // external_reference.
+  const PREF_ID = '202809963-920c288b-4ebb-40be-966f-700250fa5370'
+
   it.each([
-    ['sin pspReference', REEMBOLSO(120000, '')],
-    ['pspReference de una preferencia (no hay pago)', REEMBOLSO(120000, '202809963-920c288b-4ebb-40be-966f-700250fa5370')],
-  ])('%s → REFUND_FAILURE sin red', async (_caso, cuerpo) => {
+    ['psp de la preferencia', PREF_ID],
+    ['sin psp', ''],
+  ])('%s → busca el pago aprobado por external_reference y reembolsa ESE pago', async (_caso, psp) => {
+    const f = fetchDoble({
+      buscar: () => busqueda(pago({ id: 42, status: 'rejected' }), pago()),
+      reembolsar: () => json({ id: 790, status: 'approved' }, 201),
+    })
+    const r = await llamar(ruta, REEMBOLSO(120000, psp), f)
+    expect(r.body).toEqual({ result: 'REFUND_SUCCESS', amount: 120000, pspReference: '790' })
+    const post = peticiones(f).find((p) => p.metodo === 'POST')!
+    expect(post.url).toBe(`${URL_API_MERCADOPAGO}/v1/payments/${PAGO_ID}/refunds`)
+    expect(post.cuerpo).toEqual({})
+  })
+
+  it('psp de la preferencia y ningún pago aprobado → REFUND_FAILURE sin pedir nada', async () => {
+    const f = fetchDoble({ buscar: () => busqueda(pago({ status: 'rejected' })) })
+    const r = await llamar(ruta, REEMBOLSO(120000, PREF_ID), f)
+    expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_REEMBOLSO_SIN_PAGO })
+    expect(peticiones(f).some((p) => p.metodo === 'POST')).toBe(false)
+  })
+
+  it('psp de la preferencia y dos pagos aprobados → REFUND_FAILURE + revisión humana (no se adivina cuál)', async () => {
+    const f = fetchDoble({ buscar: () => busqueda(pago({ id: 2 }), pago({ id: 1 })) })
+    const r = await llamar(ruta, REEMBOLSO(120000, PREF_ID), f)
+    expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_REEMBOLSO_VARIOS_PAGOS })
+    expect(r.log.error).toHaveBeenCalledWith(expect.objectContaining({ revisionHumana: true }), expect.any(String))
+    expect(peticiones(f).some((p) => p.metodo === 'POST')).toBe(false)
+  })
+
+  it('psp de la preferencia y la búsqueda falla → REFUND_FAILURE «no se pudo identificar», nada se crea', async () => {
+    const f = fetchDoble({ buscar: () => json({}, 503) })
+    const r = await llamar(ruta, REEMBOLSO(120000, PREF_ID), f)
+    expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_REEMBOLSO_SIN_IDENTIFICAR })
+    expect(peticiones(f).some((p) => p.metodo === 'POST')).toBe(false)
+  })
+
+  it('psp de la preferencia con un ID de transacción no derivable → REFUND_FAILURE sin red', async () => {
     const f = fetchDoble({})
-    const r = await llamar(ruta, cuerpo, f)
+    const r = await llamar(ruta, { transaction: { id: 'no-es-un-id', pspReference: PREF_ID }, action: { amount: 120000, currency: 'COP' } }, f)
     expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_REEMBOLSO_SIN_PAGO })
     expect(f).not.toHaveBeenCalled()
   })

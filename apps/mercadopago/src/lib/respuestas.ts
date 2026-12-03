@@ -61,6 +61,8 @@ export function accionesParaResultado(result: string): Array<'REFUND'> {
 // ── Parte 5 (B-2822): mensajes fijos de reembolso y anulación con el interruptor encendido ─────────────────────
 
 export const MENSAJE_REEMBOLSO_SIN_PAGO = 'No hay un pago aprobado de Mercado Pago que reembolsar'
+export const MENSAJE_REEMBOLSO_SIN_IDENTIFICAR = 'No se pudo identificar el pago en Mercado Pago; no se movió dinero, reintente'
+export const MENSAJE_REEMBOLSO_VARIOS_PAGOS = 'Hay más de un pago aprobado en Mercado Pago para esta transacción: revise y reembolse desde el panel de Mercado Pago'
 export const MENSAJE_PAGO_NO_REEMBOLSABLE = 'El pago no está aprobado en Mercado Pago: no se puede reembolsar'
 export const MENSAJE_PAGO_AJENO = 'El pago de Mercado Pago no corresponde a esta transacción: no se reembolsa'
 export const MENSAJE_REEMBOLSO_EXCEDE = 'El importe supera lo que queda por reembolsar en Mercado Pago'

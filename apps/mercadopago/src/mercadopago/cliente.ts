@@ -22,7 +22,7 @@
 
 import { z } from 'zod'
 import { pesosCop } from '../lib/money.js'
-import { MercadoPagoHttpError, MercadoPagoRespuestaInvalida, MercadoPagoSinRespuesta } from './error.js'
+import { MercadoPagoBusquedaIncompleta, MercadoPagoHttpError, MercadoPagoRespuestaInvalida, MercadoPagoSinRespuesta } from './error.js'
 
 export const URL_API_MERCADOPAGO = 'https://api.mercadopago.com'
 
@@ -241,7 +241,7 @@ export class MercadoPagoClient {
     const json = await this.peticion(`/v1/payments/search?${qs}`, { method: 'GET' }, plazo)
     const { results, paging } = this.validar(esquemaBusqueda, json, 'búsqueda de pagos')
     if (paging && paging.total > results.length) {
-      throw new MercadoPagoRespuestaInvalida('Mercado Pago devolvió una búsqueda de pagos incompleta (más de una página)')
+      throw new MercadoPagoBusquedaIncompleta('Mercado Pago devolvió una búsqueda de pagos incompleta (más de una página)')
     }
     const propias = results.filter(
       (fila) => typeof fila === 'object' && fila !== null && (fila as { external_reference?: unknown }).external_reference === referencia,

@@ -11,7 +11,7 @@ import {
 } from './conciliacion.js'
 import { referenciaParaMercadoPago } from './referencia.js'
 import type { EventoConFecha, ListadoConciliacion, TransaccionConciliable } from './saleor-client.js'
-import { MercadoPagoHttpError, MercadoPagoRespuestaInvalida } from '../mercadopago/error.js'
+import { MercadoPagoBusquedaIncompleta, MercadoPagoHttpError, MercadoPagoRespuestaInvalida } from '../mercadopago/error.js'
 import { EXPIRACION_PREFERENCIA_MS } from '../webhooks/transaction-initialize.js'
 
 const APP_ID = 'QXBwOjE='
@@ -164,8 +164,8 @@ describe('cobros: transacciones abiertas (CHARGE_ACTION_REQUIRED sin resultado f
     expect(r.cobros).toMatchObject({ sinComprobar: 1 })
   })
 
-  it('búsqueda con más de una página → revisión humana, no reintento infinito disfrazado', async () => {
-    const m = montar({ abiertas: [abierta()], pagos: () => Promise.reject(new MercadoPagoRespuestaInvalida('Mercado Pago devolvió una búsqueda de pagos incompleta (más de una página)')) })
+  it('búsqueda con más de una página → revisión humana, no reintento infinito disfrazado (por clase, no por texto)', async () => {
+    const m = montar({ abiertas: [abierta()], pagos: () => Promise.reject(new MercadoPagoBusquedaIncompleta('texto cualquiera')) })
     const r = await m.correr()
     expect(r.cobros).toMatchObject({ revisionHumana: 1, sinComprobar: 0 })
   })
@@ -279,13 +279,42 @@ describe('reembolsos pendientes (REFUND_REQUEST sin cierre)', () => {
     expect(m.saleor.reportarEvento).toHaveBeenCalledWith(expect.objectContaining({ type: 'REFUND_FAILURE', pspReference: SIN_ID, message: MENSAJE_REEMBOLSO_NO_REGISTRADO }))
   })
 
-  it('sin id: fuera de la ventana de fecha no casa', async () => {
+  it('sin id: un reembolso desconocido del importe FUERA de la ventana → revisión humana, nunca «no registrado» (revisión B-2822)', async () => {
     const m = montar({
       conReembolso: [conReembolso([COBRO, ev('REFUND_REQUEST', { pspReference: SIN_ID, amount: 5000, createdAt: SOLICITADO })])],
       reembolsos: () => [reembolso(780, 'approved', { date_created: hace(MARGEN_REEMBOLSO_MS + 3 * 60 * 60_000) })],
     })
-    await m.correr()
-    expect(m.saleor.reportarEvento).toHaveBeenCalledWith(expect.objectContaining({ type: 'REFUND_FAILURE', message: MENSAJE_REEMBOLSO_NO_REGISTRADO }))
+    const r = await m.correr()
+    expect(m.saleor.reportarEvento).not.toHaveBeenCalled()
+    expect(r.reembolsos).toMatchObject({ sinDecidir: 1 })
+  })
+
+  it('sin id: otro sin-id del mismo importe YA CERRADO → revisión humana (pudo casarse con el mismo reembolso; revisión B-2822)', async () => {
+    const otro = '555:reembolso-sin-id:otra-clave'
+    const m = montar({
+      conReembolso: [
+        conReembolso([
+          COBRO,
+          ev('REFUND_REQUEST', { pspReference: otro, amount: 5000, createdAt: SOLICITADO }),
+          ev('REFUND_SUCCESS', { pspReference: otro, amount: 5000, createdAt: SOLICITADO }),
+          ev('REFUND_REQUEST', { pspReference: SIN_ID, amount: 5000, createdAt: SOLICITADO }),
+        ]),
+      ],
+      reembolsos: () => [reembolso(780, 'approved')],
+    })
+    const r = await m.correr()
+    expect(m.saleor.reportarEvento).not.toHaveBeenCalled()
+    expect(r.reembolsos).toMatchObject({ sinDecidir: 1 })
+  })
+
+  it('el listado de reembolsos con forma inesperada ([NV]) → revisión humana, no reintento silencioso (revisión B-2822)', async () => {
+    const m = montar({
+      conReembolso: [conReembolso([COBRO, ev('REFUND_REQUEST', { pspReference: '777', amount: 5000, createdAt: SOLICITADO })])],
+      reembolsos: () => Promise.reject(new MercadoPagoRespuestaInvalida('Mercado Pago devolvió un listado de reembolsos sin la forma documentada')),
+    })
+    const r = await m.correr()
+    expect(r.reembolsos).toMatchObject({ sinDecidir: 1, sinComprobar: 0 })
+    expect(m.log.error).toHaveBeenCalledWith(expect.objectContaining({ revisionHumana: true }), expect.any(String))
   })
 
   it('sin id: dos candidatos → revisión humana (nunca se adivina)', async () => {
@@ -333,7 +362,7 @@ describe('reembolsos pendientes (REFUND_REQUEST sin cierre)', () => {
   })
 
   it('Mercado Pago falla al listar reembolsos → sin comprobar, sin reportar', async () => {
-    const m = montar({ conReembolso: [conReembolso([COBRO, ev('REFUND_REQUEST', { pspReference: '777', amount: 5000, createdAt: SOLICITADO })])], reembolsos: () => Promise.reject(new MercadoPagoRespuestaInvalida('x')) })
+    const m = montar({ conReembolso: [conReembolso([COBRO, ev('REFUND_REQUEST', { pspReference: '777', amount: 5000, createdAt: SOLICITADO })])], reembolsos: () => Promise.reject(new MercadoPagoHttpError('x', 503)) })
     const r = await m.correr()
     expect(m.saleor.reportarEvento).not.toHaveBeenCalled()
     expect(r.reembolsos).toMatchObject({ sinComprobar: 1 })

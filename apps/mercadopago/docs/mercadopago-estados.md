@@ -269,12 +269,17 @@ temporizador. Las suscripciones de reembolso y anulación piden ahora `action { 
 
 ### `TRANSACTION_REFUND_REQUESTED`
 
-El `pspReference` de una transacción cobrada es el id del pago (partes 3 y 4).
+**Qué pago se reembolsa.** Si el `pspReference` de la transacción es un id de pago (lo deja `transaction-process`),
+ese. Si es la preferencia: `transactionEventReport` **no** cambia el psp de una transacción que ya lo tiene
+(verificado en el fork, `transaction_event_report.py`: solo lo fija si estaba vacío), así que un cobro llegado por
+notificación (parte 4) o por la conciliación deja la preferencia. Entonces se busca por `external_reference` (tope de
+4 s): un único `approved` → ese pago; ninguno → `REFUND_FAILURE` «no hay pago aprobado»; varios → `REFUND_FAILURE` +
+revisión humana (no se adivina cuál); la búsqueda falla → `REFUND_FAILURE` «no se pudo identificar el pago… reintente».
+En todos esos casos no se crea nada.
 
-1. Sin un id de pago numérico en el `pspReference`, moneda ≠ COP o importe con decimales reales → `REFUND_FAILURE`
-   sin red.
-2. Consulta previa `GET /v1/payments/{id}` con tope propio de 4 s (como wompi, B-2686). Si falla, el reembolso se
-   intenta igual. Si responde: pago de otra referencia → `REFUND_FAILURE` + revisión humana; no `approved` →
+1. Moneda ≠ COP o importe con decimales reales → `REFUND_FAILURE` sin red.
+2. Con un id de pago en el psp: consulta previa `GET /v1/payments/{id}` con tope propio de 4 s (como wompi, B-2686).
+   Si falla, el reembolso se intenta igual. Si responde: pago de otra referencia → `REFUND_FAILURE` + revisión humana; no `approved` →
    `REFUND_FAILURE`; medio sin reembolso por API → `REFUND_FAILURE` con el motivo (abajo); importe mayor que
    `transaction_amount − transaction_amount_refunded` → `REFUND_FAILURE`. Nada de eso llama a crear.
 3. Si la consulta agotó el plazo global → `REFUND_FAILURE` «no hubo tiempo» (nada se creó; el operador reintenta).
@@ -345,7 +350,7 @@ wompi.
 | `in_mediation` / `charged_back` / `refunded` / desconocido, sin aprobado | revisión humana, nada |
 | ninguno o solo `rejected`/`cancelled`, preferencia vencida | `CHARGE_FAILURE` «la preferencia venció sin un pago aprobado», psp = la preferencia (o `sin-cobro:<referencia>`) |
 | ídem, aún vigente | nada |
-| la búsqueda falla | nada (reintenta la próxima corrida); más de una página → revisión humana |
+| la búsqueda falla | nada (reintenta la próxima corrida); más de una página (`MercadoPagoBusquedaIncompleta`) → revisión humana |
 
 «Vencida» = primer `CHARGE_ACTION_REQUIRED` (cuando se creó la preferencia con vigencia de 30 min) + 30 min de margen
 (`MARGEN_CIERRE_MS`, cubre un pago en curso al vencer). Es el cierre que el ruling de Fable dejó a la conciliación:
@@ -359,10 +364,12 @@ de otra transacción del mismo checkout (el «riesgo conocido» de la guardia): 
   `approved` → `REFUND_SUCCESS`; `rejected`/`cancelled` → `REFUND_FAILURE`; otro → espera (aviso de revisión pasada
   1 h); no aparece → revisión humana.
 - psp = `<pago>:reembolso-sin-id:<clave>`: se casa con los reembolsos del pago que Saleor no conoce, del mismo importe
-  y creados entre 2 min antes y plazo + 2 min después del request. Uno → su estado decide. Varios, uno sin fecha, u
-  otro sin-id abierto del mismo importe → revisión humana (nunca se adivina). Ninguno: dentro de 1 h
+  y creados entre 2 min antes y plazo + 2 min después del request. Uno, dentro de esa ventana → su estado decide.
+  Varios, uno sin fecha o **fuera** de la ventana (MP pudo procesarlo tarde), u otro sin-id del mismo importe
+  **abierto o ya cerrado** (un sin-id cerrado pudo casarse con ese mismo reembolso, cuyo id real no queda en Saleor) →
+  revisión humana (nunca se adivina). Solo con **cero** reembolsos desconocidos del importe: dentro de 1 h
   (`MARGEN_REEMBOLSO_MS`) espera; pasada, `REFUND_FAILURE` «Mercado Pago no registró el reembolso» (no existe en MP y
-  el operador puede volver a pedirlo). A diferencia de wompi (que lo deja a revisión humana), aquí el listado de
+  el operador puede volver a pedirlo). Un listado de reembolsos con forma inesperada (`[NV]`) va a revisión humana. A diferencia de wompi (que lo deja a revisión humana), aquí el listado de
   reembolsos del pago es la fuente directa; si su forma no es la esperada, el cliente lanza y no se cierra nada.
 
 El cierre lleva el MISMO psp e importe que el request (si no, Saleor responde INCORRECT_DETAILS). Mensajes fijos;

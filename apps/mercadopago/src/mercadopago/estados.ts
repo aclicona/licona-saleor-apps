@@ -54,6 +54,11 @@ const DECISION: ReadonlyMap<string, EventoSaleor | 'revision-humana'> = new Map<
   ['charged_back', 'revision-humana'],
 ])
 
+/** Estado apto para el log: uno documentado o `desconocido` (nunca texto libre de un tercero; parte 5, B-2822). */
+export function estadoParaLog(estado: unknown): EstadoPago | 'desconocido' {
+  return typeof estado === 'string' && DECISION.has(estado) ? (estado as EstadoPago) : 'desconocido'
+}
+
 export function resultadoParaEstado(estado: unknown): ResultadoEstado {
   // `Map` y no un objeto literal: `'constructor'` o `'__proto__'` no pueden resolver contra el prototipo.
   const decision = typeof estado === 'string' ? DECISION.get(estado) : undefined

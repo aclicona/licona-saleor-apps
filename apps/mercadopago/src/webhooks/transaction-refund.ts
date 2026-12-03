@@ -12,8 +12,10 @@ import {
   MENSAJE_REEMBOLSO_EXCEDE,
   MENSAJE_REEMBOLSO_NO_APROBADO,
   MENSAJE_REEMBOLSO_RECHAZADO,
+  MENSAJE_REEMBOLSO_SIN_IDENTIFICAR,
   MENSAJE_REEMBOLSO_SIN_PAGO,
   MENSAJE_REEMBOLSO_SIN_TIEMPO,
+  MENSAJE_REEMBOLSO_VARIOS_PAGOS,
   importeDelEvento,
   respuestaFallo,
 } from '../lib/respuestas.js'
@@ -32,7 +34,7 @@ export const TOPE_CONSULTA_MS = 4000
 const REEMBOLSO_FALLIDO: ReadonlySet<string> = new Set(['rejected', 'cancelled'])
 
 export interface DependenciasReembolso {
-  mercadopago: Pick<ClienteMercadoPago, 'obtenerPago' | 'reembolsar'>
+  mercadopago: Pick<ClienteMercadoPago, 'obtenerPago' | 'reembolsar' | 'buscarPagosPorReferencia'>
 }
 
 function prop(o: unknown, clave: string): unknown {
@@ -48,6 +50,45 @@ function resumenError(err: unknown): Record<string, unknown> {
 
 type Consulta = { tipo: 'pago'; pago: PagoMercadoPago } | { tipo: 'desconocido' }
 
+type Identificacion = { tipo: 'pago'; idPago: string; consulta: Consulta } | { tipo: 'fallo'; message: string }
+
+/**
+ * El pago a reembolsar. Si el `pspReference` de la transacción es un id de pago (lo dejó `transaction-process`), ese.
+ * Si no —es la PREFERENCIA—, se busca por `external_reference`: `transactionEventReport` no cambia el psp de una
+ * transacción que ya lo tiene (`saleor/graphql/payment/mutations/transaction/transaction_event_report.py` del fork),
+ * así que un cobro llegado por notificación (parte 4) o por la conciliación deja ahí la preferencia (revisión B-2822).
+ * Varios aprobados → no se adivina cuál. La búsqueda trae los pagos completos: no hace falta otra consulta.
+ */
+async function identificarPago(ctx: ContextoFirmado, deps: DependenciasReembolso, psp: unknown, transactionId: unknown): Promise<Identificacion> {
+  const { log, plazo } = ctx
+  if (typeof psp === 'string' && ID_PAGO.test(psp)) return { tipo: 'pago', idPago: psp, consulta: await consultarPago(deps, psp, ctx) }
+  let referencia: string
+  try {
+    referencia = referenciaParaMercadoPago(String(transactionId))
+  } catch {
+    log.warn({}, 'Reembolso sin pago en el pspReference y con un ID de transacción no derivable: no se pide nada')
+    return { tipo: 'fallo', message: MENSAJE_REEMBOLSO_SIN_PAGO }
+  }
+  let pagos: PagoMercadoPago[]
+  try {
+    pagos = await deps.mercadopago.buscarPagosPorReferencia(referencia, AbortSignal.any([plazo.signal, AbortSignal.timeout(TOPE_CONSULTA_MS)]))
+  } catch (err) {
+    log.warn(resumenError(err), 'No se pudo buscar el pago a reembolsar: no se pide nada')
+    return { tipo: 'fallo', message: MENSAJE_REEMBOLSO_SIN_IDENTIFICAR }
+  }
+  const aprobados = pagos.filter((p) => p.status === 'approved')
+  if (aprobados.length === 0) {
+    log.warn({}, 'Reembolso sin un pago aprobado en Mercado Pago (no hubo cobro): no se pide nada')
+    return { tipo: 'fallo', message: MENSAJE_REEMBOLSO_SIN_PAGO }
+  }
+  if (aprobados.length > 1) {
+    log.error({ pagos: aprobados.map((p) => p.id), revisionHumana: true }, 'Reembolso con varios pagos aprobados en la transacción: no se adivina cuál')
+    return { tipo: 'fallo', message: MENSAJE_REEMBOLSO_VARIOS_PAGOS }
+  }
+  const pago = aprobados[0]!
+  return { tipo: 'pago', idPago: String(pago.id), consulta: { tipo: 'pago', pago } }
+}
+
 /** Consulta previa del pago con tope propio. Es una ayuda: si falla, el reembolso se intenta igual (como wompi). */
 async function consultarPago(deps: DependenciasReembolso, idPago: string, { log, plazo }: ContextoFirmado): Promise<Consulta> {
   try {
@@ -61,11 +102,13 @@ async function consultarPago(deps: DependenciasReembolso, idPago: string, { log,
 
 /**
  * TRANSACTION_REFUND_REQUESTED con la App encendida (B-430 parte 5, B-2822). `POST /v1/payments/{id}/refunds` sobre el
- * pago del `pspReference` (el id numérico del pago aprobado).
+ * pago del `pspReference` si es un id de pago, o sobre el ÚNICO pago aprobado de la `external_reference` si el psp es
+ * la preferencia (`identificarPago`).
  *
  * | Caso | Respuesta |
  * |---|---|
- * | sin pspReference de pago, importe con decimales reales o moneda ≠ COP | `REFUND_FAILURE` sin red |
+ * | importe con decimales reales o moneda ≠ COP | `REFUND_FAILURE` sin red |
+ * | psp de preferencia: ningún pago aprobado, varios (revisión humana) o la búsqueda falla | `REFUND_FAILURE` sin crear nada |
  * | pago de otra referencia, no `approved`, medio sin reembolso por API (efectivo, PSE) o importe > saldo | `REFUND_FAILURE` sin pedir nada (B-2686) |
  * | reembolso `approved` | `REFUND_SUCCESS`, `pspReference` = id del reembolso |
  * | reembolso `rejected`/`cancelled` | `REFUND_FAILURE` con su `pspReference` |
@@ -85,7 +128,7 @@ async function consultarPago(deps: DependenciasReembolso, idPago: string, { log,
 export async function reembolsarPago(ctx: ContextoFirmado, deps: DependenciasReembolso) {
   const { cuerpo, log, plazo } = ctx
   const transactionId = prop(prop(cuerpo, 'transaction'), 'id')
-  const idPago = prop(prop(cuerpo, 'transaction'), 'pspReference')
+  const psp = prop(prop(cuerpo, 'transaction'), 'pspReference')
   const action = prop(cuerpo, 'action')
   const moneda = prop(action, 'currency')
   const amount = importeDelEvento(cuerpo)
@@ -96,10 +139,6 @@ export async function reembolsarPago(ctx: ContextoFirmado, deps: DependenciasRee
     message,
   })
 
-  if (typeof idPago !== 'string' || !ID_PAGO.test(idPago)) {
-    log.warn({}, 'Reembolso sin un pago de Mercado Pago en el pspReference (no hubo cobro aprobado): no se pide nada')
-    return fallo(MENSAJE_REEMBOLSO_SIN_PAGO)
-  }
   if (moneda !== MONEDA_COP) {
     log.error({ moneda: typeof moneda === 'string' ? moneda.slice(0, 8) : undefined }, 'Reembolso en una moneda distinta de COP')
     return fallo(MENSAJE_MONEDA)
@@ -112,9 +151,11 @@ export async function reembolsarPago(ctx: ContextoFirmado, deps: DependenciasRee
     log.error({ amount, motivo: err.message }, 'Importe de reembolso inválido: no se pide nada a Mercado Pago')
     return fallo(MENSAJE_IMPORTE_INVALIDO)
   }
+  const identificado = await identificarPago(ctx, deps, psp, transactionId)
+  if (identificado.tipo === 'fallo') return fallo(identificado.message)
+  const { idPago, consulta } = identificado
   const plog = log.child({ pagoMercadoPago: idPago })
 
-  const consulta = await consultarPago(deps, idPago, ctx)
   let total = false
   if (consulta.tipo === 'pago') {
     const { pago } = consulta

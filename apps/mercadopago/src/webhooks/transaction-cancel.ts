@@ -8,6 +8,7 @@ import {
   respuestaFallo,
 } from '../lib/respuestas.js'
 import { MercadoPagoHttpError, MercadoPagoSinRespuesta } from '../mercadopago/error.js'
+import { estadoParaLog } from '../mercadopago/estados.js'
 import type { ClienteMercadoPago, PagoMercadoPago } from '../mercadopago/tipos.js'
 import { crearManejadorApagado, type Manejador } from './manejador-apagado.js'
 import { crearManejadorFirmado, type ContextoFirmado } from './manejador-firmado.js'
@@ -69,12 +70,12 @@ export async function anularPago({ cuerpo, log, plazo }: ContextoFirmado, deps: 
     return fallo(MENSAJE_ANULACION_FALLIDA)
   }
   if (pagos.some((p) => p.status === 'approved')) {
-    log.warn({ estados: pagos.map((p) => p.status) }, 'Anulación pedida sobre un pago ya aprobado: se debe reembolsar')
+    log.warn({ estados: pagos.map((p) => estadoParaLog(p.status)) }, 'Anulación pedida sobre un pago ya aprobado: se debe reembolsar')
     return fallo(MENSAJE_ANULACION_COBRADO)
   }
   const anulables = pagos.filter((p) => ANULABLES.has(p.status))
   if (anulables.length === 0) {
-    log.info({ estados: pagos.map((p) => p.status) }, 'Sin pagos pending/in_process que anular')
+    log.info({ estados: pagos.map((p) => estadoParaLog(p.status)) }, 'Sin pagos pending/in_process que anular')
     return fallo(MENSAJE_ANULACION_SIN_PENDIENTE)
   }
 
@@ -84,7 +85,7 @@ export async function anularPago({ cuerpo, log, plazo }: ContextoFirmado, deps: 
     try {
       const r = await deps.mercadopago.cancelar(id, { claveIdempotencia: `cancelacion-${id}` }, plazo.signal)
       if (r.status === 'cancelled') anulados.push(id)
-      else log.warn({ pagoMercadoPago: id, estado: r.status }, 'Mercado Pago no dejó el pago en cancelled')
+      else log.warn({ pagoMercadoPago: id, estado: estadoParaLog(r.status) }, 'Mercado Pago no dejó el pago en cancelled')
     } catch (err) {
       log.warn({ ...resumenError(err), pagoMercadoPago: id }, 'No se pudo anular el pago en Mercado Pago')
     }

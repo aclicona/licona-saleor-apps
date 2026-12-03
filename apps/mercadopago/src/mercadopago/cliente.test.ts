@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { type FetchFn, MercadoPagoClient, TIMEOUT_MERCADOPAGO_MS, URL_API_MERCADOPAGO, formatearFechaMercadoPago } from './cliente.js'
-import { MercadoPagoHttpError, MercadoPagoRespuestaInvalida, MercadoPagoSinRespuesta, esRechazoDefinitivo } from './error.js'
+import { MercadoPagoBusquedaIncompleta, MercadoPagoHttpError, MercadoPagoRespuestaInvalida, MercadoPagoSinRespuesta, esRechazoDefinitivo } from './error.js'
 
 // Token ficticio evidente: nunca uno real.
 const TOKEN = 'TEST-token-ficticio-0000'
@@ -210,6 +210,13 @@ describe('MercadoPagoClient.buscarPagosPorReferencia — GET /v1/payments/search
   it('paging.total mayor que los resultados recibidos → MercadoPagoRespuestaInvalida (página incompleta)', async () => {
     const { cliente } = clienteCon(json({ results: [PAGO], paging: { total: 31, limit: 30, offset: 0 } }))
     await expect(cliente.buscarPagosPorReferencia('ref-1')).rejects.toBeInstanceOf(MercadoPagoRespuestaInvalida)
+  })
+
+  it('la página incompleta es MercadoPagoBusquedaIncompleta (subclase de respuesta inválida): se distingue por clase (B-2822)', async () => {
+    const { cliente } = clienteCon(json({ results: [], paging: { total: 31 } }))
+    const err = await cliente.buscarPagosPorReferencia('ref-1').catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(MercadoPagoBusquedaIncompleta)
+    expect(err).toBeInstanceOf(MercadoPagoRespuestaInvalida)
   })
 
   it('sin coincidencias → []', async () => {

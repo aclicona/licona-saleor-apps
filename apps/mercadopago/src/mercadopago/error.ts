@@ -41,6 +41,18 @@ export class MercadoPagoRespuestaInvalida extends Error {
   }
 }
 
+/**
+ * La búsqueda de pagos trajo menos filas de las que dice `paging.total` (más de una página; parte 5, B-2822). Es una
+ * respuesta inválida —una página incompleta podría esconder el pago aprobado— que no se arregla reintentando: quien
+ * llama la distingue por CLASE (no por el texto del mensaje) y la manda a revisión humana.
+ */
+export class MercadoPagoBusquedaIncompleta extends MercadoPagoRespuestaInvalida {
+  constructor(message: string) {
+    super(message)
+    this.name = 'MercadoPagoBusquedaIncompleta'
+  }
+}
+
 /** 408/429 piden reintento: no son un rechazo definitivo. */
 const ESTADOS_4XX_REINTENTABLES = new Set([408, 429])
 
