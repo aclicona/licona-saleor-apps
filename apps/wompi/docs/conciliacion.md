@@ -221,7 +221,9 @@ pnpm contrato:sandbox
 ```
 
 Imprime UNA línea TSV `<estado>\t<causas|->\t<fecha ISO>\t<detalle>` y sale con 0 (verde), 1 (rojo) o 2 (sin_medida:
-red, llaves ausentes, 401, transacción no aprobada). Guarda dura: si `WOMPI_PRIVATE_KEY` no empieza por `prv_test_` o
+red, llaves ausentes, 401, transacción no aprobada). Los reembolsos se crean con `references: ['b1100-contrato']` (V2 de Wompi,
+B-2856: sin esa clave el sandbox responde 422 desde el 2026-12-01); si `POST /refunds` no devuelve id, la causa
+`sin_medida` es `refund_no_creado(http <status> <error.type>)` (solo el `type`, nunca `reason` ni llaves). Guarda dura: si `WOMPI_PRIVATE_KEY` no empieza por `prv_test_` o
 `WOMPI_PUBLIC_KEY` por `pub_test_`, no llama a nada (nunca contra producción). Nunca imprime llaves ni headers.
 Lógica de decisión (pura, con tests): `src/lib/contrato-sandbox.ts`; script: `scripts/contrato-sandbox.ts`.
 

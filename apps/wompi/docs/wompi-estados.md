@@ -227,6 +227,19 @@ La anulación pudo aplicarse en Wompi, por eso el estado desconocido no se cierr
 | Cualquier fallo al sondear `getRefund` tras crear | sin `result`, `pspReference` = id del reembolso |
 | `PENDING` tras el sondeo | sin `result`, `pspReference` = id del reembolso |
 
+**Cuerpo del `POST /refunds` — «V2» de Wompi (B-2856).** Desde el 2026-12-01 el sandbox rechaza con
+`422 {"error":{"type":"UNPROCESSABLE","reason":"V1 refund API is not supported in sandbox…"}}` el cuerpo
+`{transaction_id, amount_in_cents}`; el mismo endpoint acepta (201) el cuerpo con la clave `references`. Se envía
+SIEMPRE, en sandbox y producción y sin variable de entorno, `references: [<etiqueta>]` con un único elemento
+(`src/lib/etiqueta-reembolso.ts`): el id de Saleor de la transacción (el payload de `TRANSACTION_REFUND_REQUESTED` no
+trae el de la solicitud), saneado a `[A-Za-z0-9_-]` y recortado a sus **últimos** 40 caracteres (los ids globales de
+Saleor comparten el prefijo); si queda vacío, el `transaction_id` de Wompi saneado y, en último caso,
+`saleor-refund`. Es solo una etiqueta: no es idempotencia, nunca lleva datos personales, nunca es `[]` y nunca
+lanza. En sandbox la respuesta llega ya `APPROVED` (o `DECLINED` con `test_scenario`) y no se sondea; en
+producción la doc la da en `PENDING` y se sondea como siempre. `GET /refunds/{id}` y los `refunds[]` embebidos no
+cambian (la conciliación sigue igual). Un 422 en producción sigue siendo `REFUND_FAILURE` con el texto de Wompi
+(B-2524), sin reintento.
+
 Saleor (`saleor/webhook/response_schemas/transaction.py`, `payment/utils.py::_validate_transaction_action_data`)
 no admite `REFUND_REQUEST` como `result` síncrono: los valores válidos son `REFUND_SUCCESS` y `REFUND_FAILURE`;
 un `result` ausente + `pspReference` (obligatorio) se trata como respuesta asíncrona y deja el evento
