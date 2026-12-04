@@ -11,6 +11,7 @@ import {
   type TransaccionesDeCheckout,
 } from './saleor-client.js'
 import { referenciaParaWompi } from './referencia.js'
+import { esReferenciaFallida } from './referencia-reembolso.js'
 import type { WompiTransaction } from './wompi-client.js'
 import { WompiHttpError } from './wompi-error.js'
 
@@ -48,10 +49,16 @@ function esAjena(t: TransaccionDeCheckout, appId: string | undefined): boolean {
 /**
  * ¿Pudo la App crear algo en Wompi para esta transacción? Wompi admite una sola transacción por `reference`
  * (B-1095), así que cualquier rastro de ello queda aquí: un `pspReference` o un `CHARGE_ACTION_REQUIRED` (el
- * inicio de estado desconocido responde sin psp).
+ * inicio de estado desconocido responde sin psp). La referencia sintética de un REFUND/CANCEL_FAILURE
+ * (`…:reembolso-fallido:<uuid>`, `sin-psp:…`) no es un id de Wompi y no cuenta (B-2879).
  */
 function conIndicioDeCobro(t: TransaccionDeCheckout): boolean {
-  return Boolean(t.pspReference) || t.events.some((e) => Boolean(e.pspReference) || e.type === 'CHARGE_ACTION_REQUIRED')
+  return Boolean(t.pspReference) || t.events.some((e) => conPspDeWompi(e) || e.type === 'CHARGE_ACTION_REQUIRED')
+}
+
+function conPspDeWompi(e: { pspReference: string | null }): boolean {
+  const psp = e.pspReference
+  return psp ? !esReferenciaFallida(psp) : false
 }
 
 /**

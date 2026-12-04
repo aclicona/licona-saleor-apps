@@ -105,6 +105,14 @@ describe('seleccionarCandidatas', () => {
     expect(r.vencidas.map((t) => t.id)).toEqual(['vieja'])
   })
 
+  it.each([
+    ['CANCEL_FAILURE', 'sin-psp:anulacion-fallida:6f1c2a4e-0000-4000-8000-000000000001'],
+    ['REFUND_FAILURE', 'sin-psp:reembolso-fallido:6f1c2a4e-0000-4000-8000-000000000002'],
+  ])('un %s con referencia sintética de fallo no es indicio de cobro: el rechazo de la App sigue siendo final (B-2879)', (type, psp) => {
+    const t = txn('rechazo-y-fallo', MIN, { pspReference: '', events: [evento('CHARGE_FAILURE'), evento(type, psp)] })
+    expect(ids(seleccionar([t]))).toEqual([])
+  })
+
   it('un fallo sin pspReference creado por otro autor no es final', () => {
     const deOtra = txn('otra-app', MIN, { events: [evento('CHARGE_FAILURE', '', OTRA_APP)] })
     const deUsuario = txn('usuario', 2 * MIN, { events: [evento('CHARGE_FAILURE', '', USUARIO)] })

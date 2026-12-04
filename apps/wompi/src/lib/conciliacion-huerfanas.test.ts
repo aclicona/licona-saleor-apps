@@ -285,4 +285,17 @@ describe('seleccionarHuerfanas', () => {
     expect(seleccionarHuerfanas([enElLimite], { appId: APP, ahora: AHORA, ttlMs: TTL_MS })).toHaveLength(1)
     expect(seleccionarHuerfanas([enElLimite], { appId: APP, ahora: AHORA, ttlMs: TTL_MS + 1 })).toHaveLength(0)
   })
+
+  it.each([
+    ['CANCEL_FAILURE', 'sin-psp:anulacion-fallida:6f1c2a4e-0000-4000-8000-000000000001'],
+    ['REFUND_FAILURE', 'sin-psp:reembolso-fallido:6f1c2a4e-0000-4000-8000-000000000002'],
+  ])('un %s con referencia sintética de fallo no es rastro de cobro: sigue huérfana (B-2879)', (type, psp) => {
+    const conFallo = huerfana({
+      events: [
+        { type: 'CHARGE_ACTION_REQUIRED', pspReference: '', createdAt: hace(90), amount: 50000, createdBy: nuestra },
+        { type, pspReference: psp, createdAt: hace(60), amount: 50000, createdBy: nuestra },
+      ],
+    })
+    expect(seleccionarHuerfanas([conFallo], { appId: APP, ahora: AHORA, ttlMs: TTL_MS })).toHaveLength(1)
+  })
 })

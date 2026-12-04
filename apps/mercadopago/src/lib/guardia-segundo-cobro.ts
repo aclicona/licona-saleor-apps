@@ -20,6 +20,7 @@
  */
 
 import { referenciaParaMercadoPago } from './referencia.js'
+import { esReferenciaFallida } from './referencia-fallida.js'
 import type { ClienteMercadoPago } from '../mercadopago/tipos.js'
 
 /** Mensajes fijos hacia Saleor: el texto de un error va solo al log. */
@@ -92,8 +93,16 @@ function esAjena(t: Transaccion, appId: string | undefined): boolean {
   return appId !== undefined && t.createdBy !== null && t.createdBy.id !== appId
 }
 
+/**
+ * ¿El evento trae un id de Mercado Pago? La referencia sintética de un REFUND/CANCEL_FAILURE (`…:reembolso-fallido:<uuid>`,
+ * `sin-psp:…`) no lo es: ni rastro de cobro ni preferencia creada (B-2879).
+ */
+function conPspDeMercadoPago(e: { pspReference: unknown }): boolean {
+  return Boolean(e.pspReference) && !esReferenciaFallida(e.pspReference)
+}
+
 function conIndicioDeCobro(t: Transaccion): boolean {
-  return Boolean(t.pspReference) || t.events.some((e) => Boolean(e.pspReference) || e.type === 'CHARGE_ACTION_REQUIRED')
+  return Boolean(t.pspReference) || t.events.some((e) => conPspDeMercadoPago(e) || e.type === 'CHARGE_ACTION_REQUIRED')
 }
 
 /** Cobrada, o fallada con prueba (mismo criterio que wompi). */
@@ -107,7 +116,7 @@ function tieneResultadoFinal(t: Transaccion, appId: string | undefined): boolean
 
 /** ¿Llegó a crearse una preferencia? Su id queda como `pspReference` de la transacción o de algún evento. */
 function conPreferencia(t: Transaccion): boolean {
-  return Boolean(t.pspReference) || t.events.some((e) => Boolean(e.pspReference))
+  return Boolean(t.pspReference) || t.events.some(conPspDeMercadoPago)
 }
 
 function seleccionarCandidatas(transacciones: readonly Transaccion[], miId: string, appId: string | undefined, ahora: Date) {

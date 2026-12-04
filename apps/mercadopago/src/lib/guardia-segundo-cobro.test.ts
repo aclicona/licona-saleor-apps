@@ -108,6 +108,26 @@ describe('guardia de segundo cobro de Mercado Pago (B-2820)', () => {
         'sin preferencia (sin pspReference) y más vieja que el TTL',
         tx({ n: 2, min: TTL_BLOQUEO_MS / 60_000 + 1, psp: '', eventos: [{ type: 'CHARGE_ACTION_REQUIRED' }] }),
       ],
+      [
+        'fallada por esta App con un CANCEL_FAILURE de referencia sintética (B-2879: no es indicio de cobro)',
+        tx({
+          n: 2,
+          psp: '',
+          eventos: [{ type: 'CHARGE_FAILURE' }, { type: 'CANCEL_FAILURE', pspReference: 'sin-psp:anulacion-fallida:6f1c2a4e-0000-4000-8000-000000000001' }],
+        }),
+      ],
+      [
+        'vieja con solo un REFUND_FAILURE de referencia sintética (B-2879: no es preferencia creada)',
+        tx({
+          n: 2,
+          min: TTL_BLOQUEO_MS / 60_000 + 1,
+          psp: '',
+          eventos: [
+            { type: 'CHARGE_ACTION_REQUIRED' },
+            { type: 'REFUND_FAILURE', pspReference: 'sin-psp:reembolso-fallido:6f1c2a4e-0000-4000-8000-000000000002' },
+          ],
+        }),
+      ],
     ]
     it.each(casos)('no consulta a MP: %s', async (_t, t) => {
       const buscar = vi.fn().mockResolvedValue([pago('approved')])

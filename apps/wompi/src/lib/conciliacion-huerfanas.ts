@@ -1,6 +1,7 @@
 import { CODIGO_IMPORTE_INCONSISTENTE } from './saleor-errors.js'
 import { ttlBloqueoMs } from './guardia-segundo-cobro.js'
 import { referenciaParaWompi } from './referencia.js'
+import { esReferenciaFallida } from './referencia-reembolso.js'
 import type { LogConciliacion, ReportadorSaleor, VentanaConsulta } from './conciliacion.js'
 import type { TransaccionConAccionRequerida, TransaccionesConAccionRequerida } from './saleor-client.js'
 import type { WompiTransaction } from './wompi-client.js'
@@ -67,6 +68,16 @@ function ultimaActividad(t: TransaccionConAccionRequerida): number {
   return Math.max(Date.parse(t.createdAt), ...t.events.map((e) => Date.parse(e.createdAt)))
 }
 
+/**
+ * ¿El evento trae un id de Wompi? La referencia sintética de un REFUND/CANCEL_FAILURE (`…:reembolso-fallido:<uuid>`,
+ * `sin-psp:…`) no lo es: la App la inventa para que Saleor no deduplique el fallo (B-2863), así que no es rastro de
+ * cobro (B-2879).
+ */
+function conPspDeWompi(e: { pspReference: string | null }): boolean {
+  const psp = e.pspReference
+  return psp ? !esReferenciaFallida(psp) : false
+}
+
 /** Huérfanas sin rastro de cobro que superaron el TTL. Sin `appId` conocido no hay ninguna. */
 export function seleccionarHuerfanas(
   transacciones: readonly TransaccionConAccionRequerida[],
@@ -80,7 +91,7 @@ export function seleccionarHuerfanas(
       t.chargedAmount === 0 &&
       t.authorizedAmount === 0 &&
       t.chargePendingAmount === 0 &&
-      t.events.every((e) => !e.pspReference && e.type !== 'CHARGE_SUCCESS') &&
+      t.events.every((e) => !conPspDeWompi(e) && e.type !== 'CHARGE_SUCCESS') &&
       t.events.some((e) => e.type === 'CHARGE_ACTION_REQUIRED') &&
       ahora.getTime() - ultimaActividad(t) >= ttlMs,
   )
