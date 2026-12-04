@@ -127,3 +127,35 @@ export function conDetalleMedioPago(transaccion: unknown): { paymentMethodDetail
   const detalle = detalleMedioPago(transaccion)
   return detalle ? { paymentMethodDetails: detalle } : {}
 }
+
+/** Forma de un valor crudo del vencimiento, sin el valor: `ausente`, `numero`, `texto:<n>`, `texto-no-numerico:<n>`, `otro`. */
+export type FormaValor = 'ausente' | 'numero' | `texto:${number}` | `texto-no-numerico:${number}` | 'otro'
+
+export type DiagnosticoVencimiento = { clavesExtra: string[]; expMonth: FormaValor; expYear: FormaValor }
+
+const CLAVE_SEGURA = /^[A-Za-z0-9_]{1,40}$/
+const MAX_CLAVES = 30
+
+function forma(valor: unknown): FormaValor {
+  if (valor === undefined) return 'ausente'
+  if (typeof valor === 'number') return 'numero'
+  if (typeof valor === 'string') return /^\d+$/.test(valor) ? `texto:${valor.length}` : `texto-no-numerico:${valor.length}`
+  return 'otro'
+}
+
+/**
+ * B-2874: una compra real con tarjeta quedó en Saleor sin `expMonth`/`expYear`, y no hay respuestas reales de Wompi
+ * para saber si `payment_method.extra` trae el vencimiento, con otro nombre o en otro formato. Devuelve, SOLO cuando
+ * el medio es tarjeta y al detalle le falta el mes o el año, los NOMBRES de las claves de `extra` (filtrados y
+ * acotados) y la FORMA de los valores crudos del vencimiento. Nunca devuelve un valor: es apto para el log.
+ */
+export function diagnosticoVencimiento(transaccion: unknown): DiagnosticoVencimiento | undefined {
+  const detalle = detalleMedioPago(transaccion)
+  if (detalle?.type !== 'CARD' || (detalle.expMonth !== undefined && detalle.expYear !== undefined)) return undefined
+  const extra = comoObjeto(comoObjeto(comoObjeto(transaccion)?.payment_method)?.extra)
+  const clavesExtra = Object.keys(extra ?? {})
+    .filter((clave) => CLAVE_SEGURA.test(clave))
+    .sort()
+    .slice(0, MAX_CLAVES)
+  return { clavesExtra, expMonth: forma(extra?.exp_month), expYear: forma(extra?.exp_year) }
+}

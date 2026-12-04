@@ -370,6 +370,42 @@ describe('wompiIncomingHandler — contraste con la API de Wompi y frescura (B-1
     )
   })
 
+  it('tarjeta sin vencimiento: log info con solo nombres de campos, sin valores (B-2874)', async () => {
+    reportTransactionEventMock.mockResolvedValue(resultadoOk())
+    getTransactionMock.mockResolvedValue(
+      txnReal({
+        payment_method_type: 'CARD',
+        payment_method: { extra: { brand: 'MASTERCARD', last_four: '5100', card_type: 'CREDIT', card_holder: 'Ana Pérez' } },
+      }),
+    )
+
+    const { log } = await procesar()
+
+    const llamada = log.info.mock.calls.find(([, mensaje]) => String(mensaje).includes('B-2874'))
+    expect(llamada?.[0]).toEqual({
+      referencia: REFERENCIA_SALEOR,
+      clavesExtra: ['brand', 'card_holder', 'card_type', 'last_four'],
+      expMonth: 'ausente',
+      expYear: 'ausente',
+    })
+    expect(JSON.stringify(log.info.mock.calls)).not.toContain('Ana Pérez')
+    expect(reportTransactionEventMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('tarjeta con vencimiento completo: no emite el log de diagnóstico (B-2874)', async () => {
+    reportTransactionEventMock.mockResolvedValue(resultadoOk())
+    getTransactionMock.mockResolvedValue(
+      txnReal({
+        payment_method_type: 'CARD',
+        payment_method: { extra: { brand: 'VISA', last_four: '4242', exp_month: '06', exp_year: '29' } },
+      }),
+    )
+
+    const { log } = await procesar()
+
+    expect(JSON.stringify(log.info.mock.calls)).not.toContain('B-2874')
+  })
+
   it('sin medio en la transacción real no manda paymentMethodDetails', async () => {
     reportTransactionEventMock.mockResolvedValue(resultadoOk())
     getTransactionMock.mockResolvedValue(txnReal())

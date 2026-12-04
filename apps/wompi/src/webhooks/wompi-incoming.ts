@@ -13,7 +13,7 @@ import { resumenPago } from '../lib/resumen-pago.js'
 import { eventoFresco, motivoDeDiscrepancia } from '../lib/contraste-wompi.js'
 import { wompiClient } from '../lib/wompi-client.js'
 import { WompiHttpError } from '../lib/wompi-error.js'
-import { detalleMedioPago, entradaDetalleMedioPago } from '../lib/detalle-medio-pago.js'
+import { detalleMedioPago, diagnosticoVencimiento, entradaDetalleMedioPago } from '../lib/detalle-medio-pago.js'
 import { reembolsoActualizado } from './refund-updated.js'
 
 /**
@@ -242,6 +242,14 @@ export async function wompiIncomingHandler(req: FastifyRequest, reply: FastifyRe
 
   // B-2862: el medio sale de la transacción REAL (contrastada), no del cuerpo del evento.
   const paymentMethodDetails = entradaDetalleMedioPago(detalleMedioPago(real))
+  // B-2874: si la tarjeta llega sin vencimiento, deja evidencia de QUÉ campos trae Wompi (nombres y forma, sin valores).
+  const diagnostico = diagnosticoVencimiento(real)
+  if (diagnostico) {
+    log.info(
+      { referencia: txn.reference, ...diagnostico },
+      'Tarjeta sin vencimiento en la transacción de Wompi: solo nombres de campos (B-2874)',
+    )
+  }
   let resultado
   try {
     resultado = await reportTransactionEvent({

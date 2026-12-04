@@ -439,3 +439,15 @@ omite. Los contratos `TRANSACTION_PROCESS_SESSION__exito_tarjeta` / `__localizad
 
 **El proveedor («Wompi») no viaja**: ni la respuesta de sesión ni `transactionEventReport` aceptan el `name` de la
 transacción; solo `transactionCreate`/`transactionUpdate` lo admiten, y la App no los usa.
+
+**El vencimiento aún no está confirmado con respuestas reales (B-2874).** La compra real con tarjeta del 2026-12-03
+quedó en Saleor con marca, últimos 4 y «Mastercard crédito», pero sin mes ni año: el mapeo (`exp_month`/`exp_year`,
+`"06"`/`"29"`, 6/2029) es correcto, así que lo más probable es que la transacción de Wompi no los traiga en
+`payment_method.extra`, o con otro nombre o forma. Para salir de dudas, el webhook entrante (no la conciliación, que lo
+repetiría en cada pasada) registra un log `info` «Tarjeta sin vencimiento en la transacción de Wompi: solo nombres de
+campos (B-2874)» cuando el medio es tarjeta y falta el mes o el año, con `referencia`, `clavesExtra` (nombres de las
+claves de `extra`, ordenados, solo `[A-Za-z0-9_]{1,40}`, máximo 30) y la **forma** del valor crudo de `expMonth` /
+`expYear` (`ausente`, `numero`, `texto:<n>`, `texto-no-numerico:<n>`, `otro`); nunca un valor
+(`diagnosticoVencimiento` en `lib/detalle-medio-pago.ts`). Al verlo: si `clavesExtra` no trae `exp_month`/`exp_year`,
+Wompi no lo manda — documentarlo aquí y dejar el campo vacío; si viene con otro nombre o forma, ajustar el mapeo con
+su test.

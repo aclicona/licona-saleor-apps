@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { conDetalleMedioPago, detalleMedioPago, entradaDetalleMedioPago } from './detalle-medio-pago.js'
+import { conDetalleMedioPago, detalleMedioPago, diagnosticoVencimiento, entradaDetalleMedioPago } from './detalle-medio-pago.js'
 
 /** Transacción de `GET /v1/transactions/{id}` con tarjeta, como la devuelve Wompi. */
 const tarjeta = (extra: Record<string, unknown>) => ({
@@ -106,5 +106,72 @@ describe('conDetalleMedioPago — fragmento para las respuestas de sesión', () 
   })
   it('sin medio → {} (la respuesta no cambia)', () => {
     expect(conDetalleMedioPago({ status: 'APPROVED' })).toEqual({})
+  })
+})
+
+describe('diagnosticoVencimiento — solo forma y nombres de campos, nunca valores (B-2874)', () => {
+  it('tarjeta con vencimiento completo → undefined (no hay nada que diagnosticar)', () => {
+    expect(diagnosticoVencimiento(tarjeta(VISA_CREDITO))).toBeUndefined()
+  })
+
+  it('medio distinto de tarjeta (PSE) → undefined', () => {
+    expect(diagnosticoVencimiento({ payment_method_type: 'PSE', payment_method: { extra: {} } })).toBeUndefined()
+  })
+
+  it.each([undefined, null, {}, { payment_method_type: '***' }])('sin medio (%j) → undefined', (txn) => {
+    expect(diagnosticoVencimiento(txn)).toBeUndefined()
+  })
+
+  it('tarjeta sin exp_month/exp_year → claves de extra ordenadas y «ausente»', () => {
+    expect(diagnosticoVencimiento(tarjeta({ last_four: '5100', brand: 'MASTERCARD', card_type: 'CREDIT' }))).toEqual({
+      clavesExtra: ['brand', 'card_type', 'last_four'],
+      expMonth: 'ausente',
+      expYear: 'ausente',
+    })
+  })
+
+  it('tarjeta sin extra → clavesExtra vacío', () => {
+    expect(diagnosticoVencimiento({ payment_method_type: 'CARD' })).toEqual({
+      clavesExtra: [],
+      expMonth: 'ausente',
+      expYear: 'ausente',
+    })
+  })
+
+  it.each([
+    [{ exp_month: '06', exp_year: '2029/12' }, 'texto:2', 'texto-no-numerico:7'],
+    [{ exp_month: 13, exp_year: '29' }, 'numero', 'texto:2'],
+    [{ exp_month: '13', exp_year: 1999 }, 'texto:2', 'numero'],
+    [{ exp_month: null, exp_year: { y: 2029 } }, 'otro', 'otro'],
+    [{ exp_month: '', exp_year: true }, 'texto-no-numerico:0', 'otro'],
+  ])('describe la forma del valor crudo: %j → %s / %s', (extra, mesForma, anioForma) => {
+    expect(diagnosticoVencimiento(tarjeta(extra))).toMatchObject({ expMonth: mesForma, expYear: anioForma })
+  })
+
+  it('basta con que falte uno de los dos para diagnosticar', () => {
+    expect(diagnosticoVencimiento(tarjeta({ exp_month: '06' }))).toEqual({
+      clavesExtra: ['exp_month'],
+      expMonth: 'texto:2',
+      expYear: 'ausente',
+    })
+  })
+
+  it('descarta las claves con caracteres raros o demasiado largas y limita a 30', () => {
+    const extra: Record<string, unknown> = { 'clave rara': 1, 'ñandú': 1, ['x'.repeat(41)]: 1, ok_1: 1 }
+    for (let i = 0; i < 40; i++) extra[`k${String(i).padStart(2, '0')}`] = i
+    const d = diagnosticoVencimiento(tarjeta(extra))!
+    expect(d.clavesExtra).toHaveLength(30)
+    expect(d.clavesExtra).not.toContain('clave rara')
+    expect(d.clavesExtra).not.toContain('ñandú')
+    expect(d.clavesExtra.every((c) => /^[A-Za-z0-9_]{1,40}$/.test(c))).toBe(true)
+    expect(d.clavesExtra).toEqual([...d.clavesExtra].sort())
+  })
+
+  it('ningún valor de la transacción aparece en el resultado serializado', () => {
+    const extra = { ...VISA_CREDITO, exp_month: 'junio', exp_year: '2029/12', card_holder: 'Ana Pérez', bin: '424242' }
+    const serializado = JSON.stringify(diagnosticoVencimiento(tarjeta(extra)))
+    for (const valor of ['Ana Pérez', '424242', '4242', 'junio', '2029/12', 'VISA', 'CREDIT']) {
+      expect(serializado).not.toContain(valor)
+    }
   })
 })
