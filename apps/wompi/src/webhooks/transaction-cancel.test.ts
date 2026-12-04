@@ -15,13 +15,15 @@ import { WompiHttpError } from '../lib/wompi-error.js'
 const voidTransaction = vi.fn()
 const PSP = '12084641-1791286722-99200'
 const TEXTO_INTERNO = 'detalle-interno-secreto'
+/** B-2877: todo CANCEL_FAILURE lleva una referencia sintética única (Saleor deduplica por psp + tipo). */
+const PREFIJO_FALLIDA = /^12084641-1791286722-99200:anulacion-fallida:[0-9a-f-]{36}$/
 
-async function correr(pspReference: string = PSP) {
+async function correr(pspReference: string = PSP, amount = 3000) {
   const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), child: vi.fn() }
   log.child.mockReturnValue(log)
   const req = {
     rawBody: '{}',
-    body: { transaction: { id: 'T', pspReference }, action: { amount: 3000 } },
+    body: { transaction: { id: 'T', pspReference }, action: { amount } },
     headers: {},
     log,
   } as unknown as FastifyRequest
@@ -65,7 +67,12 @@ describe('transactionCancelHandler (B-1072)', () => {
 
   it('sin pspReference -> CANCEL_FAILURE con mensaje fijo', async () => {
     const { payload } = await correr('')
-    expect(payload).toEqual({ result: 'CANCEL_FAILURE', amount: 3000, message: 'Sin pspReference' })
+    expect(payload).toEqual({
+      result: 'CANCEL_FAILURE',
+      amount: 3000,
+      pspReference: expect.stringMatching(/^sin-psp:anulacion-fallida:[0-9a-f-]{36}$/),
+      message: 'Sin pspReference',
+    })
     expect(voidTransaction).not.toHaveBeenCalled()
   })
 
@@ -75,6 +82,7 @@ describe('transactionCancelHandler (B-1072)', () => {
     expect(payload.result).toBe('CANCEL_FAILURE')
     expect(payload.amount).toBe(3000)
     expect(payload.actions).toEqual(['REFUND']) // B-1089: el cobro sigue en pie
+    expect(payload.pspReference).toMatch(PREFIJO_FALLIDA)
     expect(JSON.stringify(payload)).not.toContain(TEXTO_INTERNO)
     expect(log.error).toHaveBeenCalled()
   })
@@ -92,5 +100,28 @@ describe('transactionCancelHandler (B-1072)', () => {
     expect(payload).toEqual({ pspReference: PSP })
     expect(JSON.stringify(payload)).not.toContain(TEXTO_INTERNO)
     expect(log.error).toHaveBeenCalledWith(expect.objectContaining({ err: error }), expect.any(String))
+  })
+})
+
+describe('transactionCancelHandler — pspReference único en los CANCEL_FAILURE (B-2877)', () => {
+  // Saleor deduplica eventos por (transacción, pspReference, type): dos CANCEL_FAILURE con psp nulo y distinto
+  // importe chocan («already exists with different amount») y el operador ve ese error en vez del motivo.
+  it('dos rechazos seguidos sobre la misma transacción (importes distintos) -> referencias distintas', async () => {
+    voidTransaction.mockRejectedValue(new WompiHttpError('x', 422))
+    const a = (await correr(PSP, 10000)).payload
+    const b = (await correr(PSP, 19000)).payload
+    expect(a).toMatchObject({ result: 'CANCEL_FAILURE', amount: 10000 })
+    expect(b).toMatchObject({ result: 'CANCEL_FAILURE', amount: 19000 })
+    expect(a.pspReference).toMatch(PREFIJO_FALLIDA)
+    expect(b.pspReference).toMatch(PREFIJO_FALLIDA)
+    expect(a.pspReference).not.toBe(b.pspReference)
+  })
+
+  it('dos fallos sin pspReference seguidos -> referencias sin-psp distintas y no vacías', async () => {
+    const a = (await correr('', 10000)).payload.pspReference
+    const b = (await correr('', 19000)).payload.pspReference
+    expect(a).toMatch(/^sin-psp:anulacion-fallida:/)
+    expect(b).toMatch(/^sin-psp:anulacion-fallida:/)
+    expect(a).not.toBe(b)
   })
 })

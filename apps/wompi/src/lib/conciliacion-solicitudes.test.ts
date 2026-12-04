@@ -104,6 +104,21 @@ describe('conciliarSolicitudesPendientes (anulaciones)', () => {
     expect(s.reportar).toHaveBeenCalledWith(expect.objectContaining({ pspReference: 'psp-B' }))
   })
 
+  it('un CANCEL_FAILURE con referencia fallida (B-2877) cierra su request: no se consulta Wompi', () => {
+    const FALLIDA = 'psp-A:anulacion-fallida:0b1c2d3e-0000-4000-8000-000000000000'
+    const t = transaccion({ events: [evento({ pspReference: FALLIDA }), evento({ type: 'CANCEL_FAILURE', pspReference: FALLIDA })] })
+    expect(solicitudesSinResolver(t, politicaAnulaciones(wompi({})))).toEqual([])
+  })
+
+  it('un CANCEL_REQUEST abierto con referencia fallida (B-2877) no se consulta en Wompi: sin decidir', async () => {
+    const w = wompi({ status: 'VOIDED' })
+    const t = transaccion({ events: [evento({ pspReference: 'sin-psp:anulacion-fallida:0b1c2d3e-0000-4000-8000-000000000000' })] })
+    const { r, s } = await correr([t], w)
+    expect(w.getTransaction).not.toHaveBeenCalled()
+    expect(r.sinDecidir).toBe(1)
+    expect(cierres(s)).toEqual([])
+  })
+
   it('APPROVED dentro del margen → en espera, sin reporte', async () => {
     const { r, s } = await correr([transaccion()], wompi({ status: 'APPROVED' }))
     expect(r).toMatchObject({ candidatas: 1, enEspera: 1 })

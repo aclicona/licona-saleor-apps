@@ -4,6 +4,7 @@
   "respuesta": {
     "result": "CANCEL_FAILURE",
     "amount": 120000,
+    "pspReference": "202809963-920c288b-4ebb-40be-966f-700250fa5370:anulacion-fallida:00000000-0000-4000-8000-000000000000",
     "message": "El pago ya está aprobado en Mercado Pago: use un reembolso"
   }
 }

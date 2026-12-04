@@ -18,6 +18,12 @@ vi.mock('@licona/webhook-utils', async (importOriginal) => ({
   verifySaleorWebhook: vi.fn(),
 }))
 
+// Único valor aleatorio en una respuesta: la referencia sintética de los REFUND/CANCEL_FAILURE (B-2877).
+vi.mock('node:crypto', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('node:crypto')>()),
+  randomUUID: () => '00000000-0000-4000-8000-000000000000',
+}))
+
 import type { ConfigPagos } from '../config.js'
 import { referenciaParaMercadoPago } from '../lib/referencia.js'
 import { RUTAS_WEBHOOKS } from '../manifest.js'

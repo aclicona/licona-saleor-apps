@@ -5,8 +5,11 @@
  * puede acabar visible en el Dashboard o en el storefront.
  *
  * Forma (la de `apps/wompi/contrato-respuestas/*__fallo_*.json`): `{ result, amount, message }`, con
- * `amount` tomado del `action.amount` del evento. Sin `pspReference`: no se creó nada en Mercado Pago.
+ * `amount` tomado del `action.amount` del evento. No se creó nada en Mercado Pago: `REFUND_FAILURE` y `CANCEL_FAILURE`
+ * llevan una referencia sintética única (`referencia-fallida.ts`, B-2877); `CHARGE_FAILURE`, ninguna.
  */
+
+import { referenciaFallida } from './referencia-fallida.js'
 
 export const MENSAJE_NO_DISPONIBLE = 'Mercado Pago no está disponible'
 
@@ -15,6 +18,7 @@ export type ResultadoFallo = 'CHARGE_FAILURE' | 'REFUND_FAILURE' | 'CANCEL_FAILU
 export interface RespuestaFallo {
   result: ResultadoFallo
   amount?: number
+  pspReference?: string
   message: string
 }
 
@@ -29,7 +33,13 @@ export function importeDelEvento(cuerpo: unknown): number | undefined {
 
 export function respuestaFallo(result: ResultadoFallo, cuerpo: unknown): RespuestaFallo {
   const amount = importeDelEvento(cuerpo)
-  return { result, ...(amount === undefined ? {} : { amount }), message: MENSAJE_NO_DISPONIBLE }
+  const pspReference = result === 'CHARGE_FAILURE' ? undefined : referenciaFallida(result, cuerpo)
+  return {
+    result,
+    ...(amount === undefined ? {} : { amount }),
+    ...(pspReference === undefined ? {} : { pspReference }),
+    message: MENSAJE_NO_DISPONIBLE,
+  }
 }
 
 /** PAYMENT_GATEWAY_INITIALIZE_SESSION: la pasarela no se ofrece (sin llave pública ni métodos). */

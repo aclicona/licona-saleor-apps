@@ -394,6 +394,19 @@ visible y reembolsable— con `log.fatal` de revisión humana, nunca en silencio
 `CANCEL_FAILURE` ante lo desconocido (a diferencia del reembolso): no mueve dinero, el pago sigue pendiente en MP y el
 operador puede reintentar.
 
+**`pspReference` de los `REFUND_FAILURE` / `CANCEL_FAILURE` sin nada creado en MP (B-2877, receta de B-2863 de
+wompi).** Todos los fallos de reembolso y anulación, con la App encendida o apagada, llevan una referencia sintética
+**única por solicitud**: `<psp de la transacción>:reembolso-fallido:<uuid>` o `…:anulacion-fallida:<uuid>` (`sin-psp:…`
+si no hay psp; `lib/referencia-fallida.ts`). Saleor deduplica los eventos de una transacción por `pspReference` +
+`type` (`payment/utils.py::deduplicate_event`): con el psp nulo, un segundo fallo con otro importe chocaba con el
+anterior y el operador veía «already exists with different amount» en vez del motivo. Excepción: el `REFUND_FAILURE`
+de un reembolso que MP sí creó y rechazó (`rejected`/`cancelled`) conserva el id real del reembolso. No es un id de MP:
+no es numérica ni lleva `:reembolso-sin-id:`, así que la conciliación nunca la consulta (un request abierto con ella
+cae en «psp con forma desconocida» → revisión humana) ni la casa con un reembolso. **`CHARGE_FAILURE` no la lleva**
+(ni `TRANSACTION_CHARGE_REQUESTED` ni el inicio/proceso): la guardia de segundo cobro toma un `CHARGE_FAILURE` con
+psp como fallo probado (`tieneResultadoFinal`) y dejaría de consultar MP por esa transacción; además MP nunca ofrece
+`CHARGE` en `availableActions`.
+
 ### Conciliación periódica
 
 **Decisión (calco de wompi, B-412):** un temporizador **en proceso** dentro de la App (`conciliacion-periodica.ts`),

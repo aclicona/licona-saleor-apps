@@ -326,6 +326,26 @@ describe('reembolsos pendientes (REFUND_REQUEST sin cierre)', () => {
     expect(m.saleor.reportarEvento).toHaveBeenCalledWith(expect.objectContaining({ type: 'REFUND_FAILURE', pspReference: '777', amount: 5000 }))
   })
 
+  it('B-2877: un REFUND_REQUEST con referencia fallida cerrado por su REFUND_FAILURE no es candidato', async () => {
+    const FALLIDA = '555:reembolso-fallido:0b6f6f3c-6c2a-4a8e-9a3e-1f2e3d4c5b6a'
+    const m = montar({
+      conReembolso: [conReembolso([COBRO, ev('REFUND_REQUEST', { pspReference: FALLIDA, amount: 5000, createdAt: SOLICITADO }), ev('REFUND_FAILURE', { pspReference: FALLIDA, amount: 5000 })])],
+      reembolsos: () => [reembolso(780, 'approved')],
+    })
+    const r = await m.correr()
+    expect(m.mercadopago.listarReembolsos).not.toHaveBeenCalled()
+    expect(r.reembolsos).toMatchObject({ candidatas: 0 })
+  })
+
+  it('B-2877: un REFUND_REQUEST abierto con referencia fallida no se consulta en Mercado Pago: revisión humana', async () => {
+    const FALLIDA = '555:reembolso-fallido:0b6f6f3c-6c2a-4a8e-9a3e-1f2e3d4c5b6a'
+    const m = montar({ conReembolso: [conReembolso([COBRO, ev('REFUND_REQUEST', { pspReference: FALLIDA, amount: 5000, createdAt: SOLICITADO })])], reembolsos: () => [reembolso(780, 'approved')] })
+    const r = await m.correr()
+    expect(m.mercadopago.listarReembolsos).not.toHaveBeenCalled()
+    expect(m.saleor.reportarEvento).not.toHaveBeenCalled()
+    expect(r.reembolsos).toMatchObject({ sinDecidir: 1 })
+  })
+
   it('con id conocido aún in_process → en espera, sin reportar', async () => {
     const m = montar({ conReembolso: [conReembolso([COBRO, ev('REFUND_REQUEST', { pspReference: '777', amount: 5000, createdAt: SOLICITADO })])], reembolsos: () => [reembolso(777, 'in_process')] })
     const r = await m.correr()

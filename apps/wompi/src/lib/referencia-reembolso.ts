@@ -30,12 +30,28 @@ export function transaccionDeReferenciaSinId(psp: string): string | undefined {
  * consulta (`GET /refunds/{id}`) ni cuenta como reembolso conocido en la conciliación (B-1077/B-1097).
  */
 export const SEPARADOR_REEMBOLSO_FALLIDO = ':reembolso-fallido:'
+/**
+ * Lo mismo para los `CANCEL_FAILURE` síncronos de `transaction-cancel` (B-2877): payload sin `pspReference` o rechazo
+ * definitivo de Wompi al anular. Formato `<psp de la transacción>:anulacion-fallida:<uuid>` (o `sin-psp:…`). No es un
+ * id de Wompi: la conciliación de anulaciones nunca la consulta (`GET /transactions/{id}`).
+ */
+export const SEPARADOR_ANULACION_FALLIDA = ':anulacion-fallida:'
 const PREFIJO_SIN_PSP = 'sin-psp'
+const SEPARADORES_FALLIDOS = [SEPARADOR_REEMBOLSO_FALLIDO, SEPARADOR_ANULACION_FALLIDA]
 
-export function referenciaReembolsoFallido(pspTransaccion: string | undefined): string {
-  return `${pspTransaccion || PREFIJO_SIN_PSP}${SEPARADOR_REEMBOLSO_FALLIDO}${randomUUID()}`
+function referenciaFallida(pspTransaccion: string | undefined, separador: string): string {
+  return `${pspTransaccion || PREFIJO_SIN_PSP}${separador}${randomUUID()}`
 }
 
+export function referenciaReembolsoFallido(pspTransaccion: string | undefined): string {
+  return referenciaFallida(pspTransaccion, SEPARADOR_REEMBOLSO_FALLIDO)
+}
+
+export function referenciaAnulacionFallida(pspTransaccion: string | undefined): string {
+  return referenciaFallida(pspTransaccion, SEPARADOR_ANULACION_FALLIDA)
+}
+
+/** ¿Es una referencia sintética de fallo (reembolso o anulación) y no un id de Wompi? */
 export function esReferenciaFallida(psp: string): boolean {
-  return psp.includes(SEPARADOR_REEMBOLSO_FALLIDO)
+  return SEPARADORES_FALLIDOS.some((sep) => psp.includes(sep))
 }

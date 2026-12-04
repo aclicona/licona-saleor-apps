@@ -40,6 +40,9 @@ Tras el bucle de transacciones, la misma corrida cierra las **anulaciones que qu
   `cancelPendingAmount > 0`; por cada request sin cierre pregunta a Wompi (`GET /transactions/{psp}`) y reporta
   `CANCEL_SUCCESS` (`VOIDED`) o `CANCEL_FAILURE` (`APPROVED` pasado el margen). Reglas en `wompi-estados.md`.
   Reporta con el `pspReference` y el importe del request (no los de Wompi); si difieren, `warn`.
+- **Fallidas sin anulación (B-2877):** un psp `…:anulacion-fallida:<uuid>` es sintético (ver `wompi-estados.md`):
+  su request nace cerrado por el `CANCEL_FAILURE` del mismo psp; si apareciera abierto, no se consulta en Wompi y
+  queda sin decidir (`REFERENCIA_FALLIDA`).
 - **Por qué se consulta Saleor y no el listado de Wompi:** la fecha del request no es la de la transacción; una
   venta de hace días puede anularse hoy y el listado por fecha de creación no la vería.
 - **Resumen:** clave opcional `anulaciones` en el resultado y en el log «Conciliación terminada», con

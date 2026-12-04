@@ -4,6 +4,7 @@
   "respuesta": {
     "result": "CANCEL_FAILURE",
     "amount": 3000,
+    "pspReference": "sin-psp:anulacion-fallida:00000000-0000-4000-8000-000000000000",
     "message": "Sin pspReference"
   }
 }

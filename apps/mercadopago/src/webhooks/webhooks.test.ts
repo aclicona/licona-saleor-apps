@@ -42,8 +42,13 @@ const ESPERADO: Record<string, unknown> = {
   [RUTAS_WEBHOOKS.transactionInitialize]: { result: 'CHARGE_FAILURE', amount: 120000, message: MENSAJE_NO_DISPONIBLE },
   [RUTAS_WEBHOOKS.transactionProcess]: { result: 'CHARGE_FAILURE', amount: 120000, message: MENSAJE_NO_DISPONIBLE },
   [RUTAS_WEBHOOKS.transactionCharge]: { result: 'CHARGE_FAILURE', amount: 120000, message: MENSAJE_NO_DISPONIBLE },
-  [RUTAS_WEBHOOKS.transactionRefund]: { result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_NO_DISPONIBLE },
-  [RUTAS_WEBHOOKS.transactionCancel]: { result: 'CANCEL_FAILURE', amount: 120000, message: MENSAJE_NO_DISPONIBLE },
+  // B-2877: referencia sintética única por solicitud (Saleor deduplica por psp + tipo); CHARGE_FAILURE no la lleva.
+  [RUTAS_WEBHOOKS.transactionRefund]: {
+    result: 'REFUND_FAILURE', amount: 120000, pspReference: expect.stringMatching(/:reembolso-fallido:[0-9a-f-]{36}$/), message: MENSAJE_NO_DISPONIBLE,
+  },
+  [RUTAS_WEBHOOKS.transactionCancel]: {
+    result: 'CANCEL_FAILURE', amount: 120000, pspReference: expect.stringMatching(/:anulacion-fallida:[0-9a-f-]{36}$/), message: MENSAJE_NO_DISPONIBLE,
+  },
 }
 
 function llamar(config: ConfigPagos, ruta: string, cuerpo: unknown = CUERPO, raw = RAW) {
@@ -144,7 +149,9 @@ describe('importe de la respuesta', () => {
     const cuerpo = { ...CUERPO, action: { amount: 3000, currency: 'COP' } }
     const { promesa, estado } = llamar(APAGADA, RUTAS_WEBHOOKS.transactionRefund, cuerpo, JSON.stringify(cuerpo))
     await promesa
-    expect(estado.body).toEqual({ result: 'REFUND_FAILURE', amount: 3000, message: MENSAJE_NO_DISPONIBLE })
+    expect(estado.body).toEqual({
+      result: 'REFUND_FAILURE', amount: 3000, pspReference: expect.stringMatching(/:reembolso-fallido:/), message: MENSAJE_NO_DISPONIBLE,
+    })
   })
 
   it('con un payload sin action responde el fallo sin inventar importe (no lanza)', async () => {

@@ -4,6 +4,7 @@ import { wompiClient } from '../lib/wompi-client.js'
 import { camposDeCorrelacion } from '../lib/correlacion.js'
 import { accionesParaEvento } from '../lib/acciones.js'
 import { esRechazoDefinitivo } from '../lib/wompi-error.js'
+import { referenciaAnulacionFallida } from '../lib/referencia-reembolso.js'
 
 interface TransactionCancelPayload {
   transaction: { id: string; pspReference: string }
@@ -12,6 +13,11 @@ interface TransactionCancelPayload {
 
 /** Mensaje fijo hacia Saleor: el texto del error real va solo al log. */
 const MENSAJE_RECHAZO = 'Wompi rechazó la solicitud de anulación'
+
+// B-2877: todo CANCEL_FAILURE síncrono lleva `pspReference` sintético único por solicitud
+// (`<psp>:anulacion-fallida:<uuid>`, `referencia-reembolso.ts`). Saleor deduplica los eventos por psp + tipo: con
+// el psp nulo, un segundo fallo con otro importe chocaba («already exists with different amount»). Tampoco el psp
+// real de la transacción: dos fallos con importes distintos chocarían igual entre sí.
 
 export async function transactionCancelHandler(req: FastifyRequest, reply: FastifyReply) {
   // El plazo global cuenta desde la llegada de la petición (B-1080): ver transaction-process.ts.
@@ -38,7 +44,12 @@ export async function transactionCancelHandler(req: FastifyRequest, reply: Fasti
   const { transaction, action } = req.body as TransactionCancelPayload
   if (!transaction.pspReference) {
     log.warn('Sin pspReference en el payload: no hay transacción de Wompi que anular')
-    return reply.send({ result: 'CANCEL_FAILURE', amount: action.amount, message: 'Sin pspReference' })
+    return reply.send({
+      result: 'CANCEL_FAILURE',
+      amount: action.amount,
+      pspReference: referenciaAnulacionFallida(transaction.pspReference),
+      message: 'Sin pspReference',
+    })
   }
 
   try {
@@ -50,7 +61,13 @@ export async function transactionCancelHandler(req: FastifyRequest, reply: Fasti
     if (esRechazoDefinitivo(error)) {
       log.error({ err: error, status: error.status, amount: action.amount }, 'Wompi rechazó la anulación')
       // B-1089: Wompi rechazó anular, el cobro sigue en pie → que el Dashboard ofrezca Reembolsar.
-      return reply.send({ result: 'CANCEL_FAILURE', amount: action.amount, message: MENSAJE_RECHAZO, actions: accionesParaEvento('CANCEL_FAILURE') })
+      return reply.send({
+        result: 'CANCEL_FAILURE',
+        amount: action.amount,
+        pspReference: referenciaAnulacionFallida(transaction.pspReference),
+        message: MENSAJE_RECHAZO,
+        actions: accionesParaEvento('CANCEL_FAILURE'),
+      })
     }
     // B-1072: CANCEL_FAILURE es final en Saleor. Un timeout, un fallo de red, un 5xx
     // o un 408/429 dejan el estado DESCONOCIDO (la anulación pudo aplicarse en Wompi).

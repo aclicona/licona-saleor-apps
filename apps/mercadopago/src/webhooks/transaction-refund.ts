@@ -3,6 +3,7 @@ import { claveDeSaleor } from '../lib/clave-idempotencia.js'
 import { clasificarMedio, mensajeMedioNoReembolsable, type MedioConsultado } from '../lib/medio-reembolsable.js'
 import { ImporteInvalido, MONEDA_COP, pesosCopDesdeSaleor } from '../lib/money.js'
 import { referenciaReembolsoSinId } from '../lib/referencia-reembolso.js'
+import { referenciaFallida } from '../lib/referencia-fallida.js'
 import { referenciaParaMercadoPago } from '../lib/referencia.js'
 import {
   MENSAJE_IMPORTE_INVALIDO,
@@ -164,9 +165,12 @@ export async function reembolsarPago(ctx: ContextoFirmado, deps: DependenciasRee
   const action = prop(cuerpo, 'action')
   const moneda = prop(action, 'currency')
   const amount = importeDelEvento(cuerpo)
+  // B-2877: sin reembolso de Mercado Pago, psp sintético único (Saleor deduplica por psp + tipo); `extra` lo sustituye
+  // por el id real cuando MP rechazó un reembolso que sí creó.
   const fallo = (message: string, extra: Record<string, unknown> = {}) => ({
     result: 'REFUND_FAILURE',
     ...(amount === undefined ? {} : { amount }),
+    pspReference: referenciaFallida('REFUND_FAILURE', cuerpo),
     ...extra,
     message,
   })

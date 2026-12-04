@@ -249,6 +249,9 @@ export function politicaAnulaciones(
     tipoFallo: 'CANCEL_FAILURE',
     importePendiente: (t) => t.cancelPendingAmount,
     async decidir(s, ahora) {
+      // B-2877: una referencia `anulacion-fallida` no es un id de Wompi y su request ya nace cerrado por el
+      // CANCEL_FAILURE del mismo psp; si apareciera abierto, revisión humana sin consultar a Wompi.
+      if (esReferenciaFallida(s.pspReference)) return { tipo: 'sin-decidir', estadoWompi: 'REFERENCIA_FALLIDA' }
       const txn = await wompi.getTransaction(s.pspReference)
       const base = { estadoWompi: txn.status, importeWompiCop: importeWompiCop(txn) }
       if (txn.status === 'VOIDED') return { tipo: 'exito', mensaje: MENSAJE_ANULACION_OK, ...base }

@@ -1,6 +1,7 @@
 import type { ConfigPagos } from '../config.js'
 import { claveDeSaleor } from '../lib/clave-idempotencia.js'
 import { referenciaParaMercadoPago } from '../lib/referencia.js'
+import { referenciaFallida } from '../lib/referencia-fallida.js'
 import {
   MENSAJE_ANULACION_COBRADO,
   MENSAJE_ANULACION_FALLIDA,
@@ -86,7 +87,14 @@ function primerPago(pagos: PagoMercadoPago[]): number | undefined {
  */
 export async function anularPago({ cuerpo, log, plazo }: ContextoFirmado, deps: DependenciasAnulacion) {
   const amount = importeDelEvento(cuerpo)
-  const fallo = (message: string) => ({ result: 'CANCEL_FAILURE', ...(amount === undefined ? {} : { amount }), message })
+  // B-2877: psp sintético único por solicitud (Saleor deduplica por psp + tipo). Ni nulo ni el de la transacción:
+  // dos fallos con importes distintos chocarían («already exists with different amount»).
+  const fallo = (message: string) => ({
+    result: 'CANCEL_FAILURE',
+    ...(amount === undefined ? {} : { amount }),
+    pspReference: referenciaFallida('CANCEL_FAILURE', cuerpo),
+    message,
+  })
   const claveSaleor = claveDeSaleor(cuerpo)
   if (claveSaleor === undefined) {
     log.error({}, 'Evento de anulación sin idempotencyKey válida: no se pide nada a Mercado Pago')

@@ -124,6 +124,9 @@ const REEMBOLSO = (amount: number | string = 120000, psp = PAGO_ID, currency: un
   idempotencyKey,
 })
 const ANULACION = { transaction: { id: TX_ID, pspReference: 'pref-1' }, action: { amount: 120000, currency: 'COP' }, idempotencyKey: CLAVE_SALEOR }
+/** B-2877: todo REFUND/CANCEL_FAILURE sin psp de Mercado Pago lleva una referencia sintética única (Saleor deduplica por psp + tipo). */
+const R_FALLIDO = expect.stringMatching(/:reembolso-fallido:[0-9a-f-]{36}$/)
+const A_FALLIDA = expect.stringMatching(/:anulacion-fallida:[0-9a-f-]{36}$/)
 const busqueda = (...results: unknown[]) => json({ results, paging: { total: results.length } })
 
 beforeEach(() => {
@@ -177,7 +180,7 @@ describe('TRANSACTION_REFUND_REQUESTED encendido', () => {
     const f = fetchDoble({})
     const { idempotencyKey: _sin, ...base } = REEMBOLSO()
     const r = await llamar(ruta, clave === undefined ? base : { ...base, idempotencyKey: clave }, f)
-    expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_SIN_CLAVE_IDEMPOTENCIA })
+    expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, pspReference: R_FALLIDO, message: MENSAJE_SIN_CLAVE_IDEMPOTENCIA })
     expect(f).not.toHaveBeenCalled()
   })
 
@@ -190,14 +193,15 @@ describe('TRANSACTION_REFUND_REQUESTED encendido', () => {
     const r = await llamar(ruta, REEMBOLSO(), f)
     expect(r.body).toMatchObject({ result: 'REFUND_FAILURE', amount: 120000 })
     expect((r.body as { message: string }).message).toMatch(motivo)
-    expect((r.body as { pspReference?: string }).pspReference).toBeUndefined()
+    // B-2877: sin reembolso en Mercado Pago, referencia sintética (no un id de MP).
+    expect((r.body as { pspReference?: string }).pspReference).toEqual(R_FALLIDO)
     expect(peticiones(f).some((p) => p.metodo === 'POST')).toBe(false)
   })
 
   it.each(['pending', 'rejected', 'cancelled'])('pago %s (nunca cobrado) → REFUND_FAILURE sin pedir nada', async (status) => {
     const f = fetchDoble({ pago: () => json(pago({ status })) })
     const r = await llamar(ruta, REEMBOLSO(), f)
-    expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_PAGO_NO_REEMBOLSABLE })
+    expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, pspReference: R_FALLIDO, message: MENSAJE_PAGO_NO_REEMBOLSABLE })
     expect(peticiones(f).some((p) => p.metodo === 'POST')).toBe(false)
   })
 
@@ -231,7 +235,7 @@ describe('TRANSACTION_REFUND_REQUESTED encendido', () => {
         reembolsar: () => json({ message: 'Payment already refunded' }, 400),
       })
       const r = await llamar(ruta, REEMBOLSO(), f)
-      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_PAGO_NO_REEMBOLSABLE })
+      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, pspReference: R_FALLIDO, message: MENSAJE_PAGO_NO_REEMBOLSABLE })
       expect(clavePost(f)).toBe(`reembolso-${CLAVE_SALEOR}`)
     })
 
@@ -250,7 +254,7 @@ describe('TRANSACTION_REFUND_REQUESTED encendido', () => {
     it('importe mayor que el saldo y MP rechaza (4xx) → REFUND_FAILURE «supera lo que queda»', async () => {
       const f = fetchDoble({ pago: () => json(pago({ transaction_amount_refunded: 110000 })), listar: yaReembolsado(20000), reembolsar: () => json({}, 400) })
       const r = await llamar(ruta, REEMBOLSO(20000), f)
-      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 20000, message: MENSAJE_REEMBOLSO_EXCEDE })
+      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 20000, pspReference: R_FALLIDO, message: MENSAJE_REEMBOLSO_EXCEDE })
     })
 
     it('un saldo parcial ya reembolsado NUNCA se convierte en total: el reintento manda amount explícito', async () => {
@@ -258,7 +262,7 @@ describe('TRANSACTION_REFUND_REQUESTED encendido', () => {
       const f = fetchDoble({ pago: () => json(pago({ transaction_amount_refunded: 20000 })), listar: yaReembolsado(120000), reembolsar: () => json({}, 400) })
       const r = await llamar(ruta, REEMBOLSO(120000), f)
       expect(peticiones(f).find((p) => p.metodo === 'POST')!.cuerpo).toEqual({ amount: 120000 })
-      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_REEMBOLSO_EXCEDE })
+      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, pspReference: R_FALLIDO, message: MENSAJE_REEMBOLSO_EXCEDE })
     })
 
     it('MP devuelve un reembolso con OTRO importe → REFUND_FAILURE original + revisión humana (no se adopta)', async () => {
@@ -268,7 +272,7 @@ describe('TRANSACTION_REFUND_REQUESTED encendido', () => {
         reembolsar: () => json({ id: 802, amount: 5000, status: 'approved' }, 201),
       })
       const r = await llamar(ruta, REEMBOLSO(), f)
-      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_PAGO_NO_REEMBOLSABLE })
+      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, pspReference: R_FALLIDO, message: MENSAJE_PAGO_NO_REEMBOLSABLE })
       expect(r.log.error).toHaveBeenCalledWith(expect.objectContaining({ revisionHumana: true }), expect.any(String))
     })
 
@@ -293,41 +297,41 @@ describe('TRANSACTION_REFUND_REQUESTED encendido', () => {
     it('psp de la preferencia, pago ya refunded y MP rechaza (4xx) → REFUND_FAILURE «no hay un pago aprobado»', async () => {
       const f = fetchDoble({ buscar: () => busqueda(pago({ status: 'refunded', transaction_amount_refunded: 120000 })), listar: yaReembolsado(120000), reembolsar: () => json({}, 400) })
       const r = await llamar(ruta, REEMBOLSO(120000, PREF_ID), f)
-      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_REEMBOLSO_SIN_PAGO })
+      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, pspReference: R_FALLIDO, message: MENSAJE_REEMBOLSO_SIN_PAGO })
     })
 
     it('psp de la preferencia con DOS pagos refunded → REFUND_FAILURE sin POST (no se adivina cuál)', async () => {
       const f = fetchDoble({ buscar: () => busqueda(pago({ id: 2, status: 'refunded' }), pago({ id: 1, status: 'refunded' })) })
       const r = await llamar(ruta, REEMBOLSO(120000, PREF_ID), f)
-      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_REEMBOLSO_SIN_PAGO })
+      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, pspReference: R_FALLIDO, message: MENSAJE_REEMBOLSO_SIN_PAGO })
       expect(peticiones(f).some((p) => p.metodo === 'POST')).toBe(false)
     })
 
     it('pago ajeno ya refunded → REFUND_FAILURE «ajeno» SIN POST (la pertenencia se comprueba antes)', async () => {
       const f = fetchDoble({ pago: () => json(pago({ status: 'refunded', external_reference: 'saleor-otra' })), reembolsar: () => json({ id: 1, status: 'approved' }, 201) })
       const r = await llamar(ruta, REEMBOLSO(), f)
-      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_PAGO_AJENO })
+      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, pspReference: R_FALLIDO, message: MENSAJE_PAGO_AJENO })
       expect(peticiones(f).some((p) => p.metodo === 'POST')).toBe(false)
     })
 
     it('pago ajeno con importe mayor que el saldo → REFUND_FAILURE «ajeno» SIN POST', async () => {
       const f = fetchDoble({ pago: () => json(pago({ transaction_amount_refunded: 110000, external_reference: 'saleor-otra' })) })
       const r = await llamar(ruta, REEMBOLSO(20000), f)
-      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 20000, message: MENSAJE_PAGO_AJENO })
+      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 20000, pspReference: R_FALLIDO, message: MENSAJE_PAGO_AJENO })
       expect(peticiones(f).some((p) => p.metodo === 'POST')).toBe(false)
     })
 
     it('importe mayor que el saldo SIN un reembolso de ese importe en MP → REFUND_FAILURE «supera» sin POST', async () => {
       const f = fetchDoble({ pago: () => json(pago({ transaction_amount_refunded: 110000 })), listar: yaReembolsado(110000), reembolsar: () => json({ id: 1, amount: 20000, status: 'approved' }, 201) })
       const r = await llamar(ruta, REEMBOLSO(20000), f)
-      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 20000, message: MENSAJE_REEMBOLSO_EXCEDE })
+      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 20000, pspReference: R_FALLIDO, message: MENSAJE_REEMBOLSO_EXCEDE })
       expect(hayPost(f)).toBe(false)
     })
 
     it.each(['rejected', 'cancelled'])('el reembolso de ese importe está %s → no cuenta: REFUND_FAILURE sin POST', async (status) => {
       const f = fetchDoble({ pago: () => json(pago({ transaction_amount_refunded: 110000 })), listar: yaReembolsado(20000, status), reembolsar: () => json({ id: 1, amount: 20000, status: 'approved' }, 201) })
       const r = await llamar(ruta, REEMBOLSO(20000), f)
-      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 20000, message: MENSAJE_REEMBOLSO_EXCEDE })
+      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 20000, pspReference: R_FALLIDO, message: MENSAJE_REEMBOLSO_EXCEDE })
       expect(hayPost(f)).toBe(false)
     })
 
@@ -338,14 +342,14 @@ describe('TRANSACTION_REFUND_REQUESTED encendido', () => {
     ])('la consulta de reembolsos falla (%s) → REFUND_FAILURE original sin POST (lado seguro)', async (_caso, respuesta) => {
       const f = fetchDoble({ pago: () => json(pago({ transaction_amount_refunded: 110000 })), listar: respuesta, reembolsar: () => json({ id: 1, amount: 20000, status: 'approved' }, 201) })
       const r = await llamar(ruta, REEMBOLSO(20000), f)
-      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 20000, message: MENSAJE_REEMBOLSO_EXCEDE })
+      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 20000, pspReference: R_FALLIDO, message: MENSAJE_REEMBOLSO_EXCEDE })
       expect(hayPost(f)).toBe(false)
     })
 
     it('pago refunded sin un reembolso del importe pedido (devuelto por otra vía) → REFUND_FAILURE sin POST', async () => {
       const f = fetchDoble({ pago: () => json(pago({ status: 'refunded', transaction_amount_refunded: 120000 })), listar: () => json([]), reembolsar: () => json({ id: 1, amount: 120000, status: 'approved' }, 201) })
       const r = await llamar(ruta, REEMBOLSO(), f)
-      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_PAGO_NO_REEMBOLSABLE })
+      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, pspReference: R_FALLIDO, message: MENSAJE_PAGO_NO_REEMBOLSABLE })
       expect(hayPost(f)).toBe(false)
     })
 
@@ -356,7 +360,7 @@ describe('TRANSACTION_REFUND_REQUESTED encendido', () => {
         reembolsar: () => json({ id: 804, status: 'approved' }, 201),
       })
       const r = await llamar(ruta, REEMBOLSO(), f)
-      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_PAGO_NO_REEMBOLSABLE })
+      expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, pspReference: R_FALLIDO, message: MENSAJE_PAGO_NO_REEMBOLSABLE })
       expect(r.log.error).toHaveBeenCalledWith(expect.objectContaining({ revisionHumana: true }), expect.any(String))
     })
   })
@@ -364,7 +368,7 @@ describe('TRANSACTION_REFUND_REQUESTED encendido', () => {
   it('pago de otra referencia → REFUND_FAILURE + revisión humana, sin pedir nada', async () => {
     const f = fetchDoble({ pago: () => json(pago({ external_reference: 'saleor-otra' })) })
     const r = await llamar(ruta, REEMBOLSO(), f)
-    expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_PAGO_AJENO })
+    expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, pspReference: R_FALLIDO, message: MENSAJE_PAGO_AJENO })
     expect(r.log.error).toHaveBeenCalledWith(expect.objectContaining({ revisionHumana: true }), expect.any(String))
     expect(peticiones(f).some((p) => p.metodo === 'POST')).toBe(false)
   })
@@ -375,7 +379,7 @@ describe('TRANSACTION_REFUND_REQUESTED encendido', () => {
   ])('M2: la consulta previa falla (%s) → REFUND_FAILURE «no se pudo verificar», sin mover dinero', async (_caso, respuesta) => {
     const f = fetchDoble({ pago: respuesta, reembolsar: () => json({ id: 780, status: 'approved' }, 201) })
     const r = await llamar(ruta, REEMBOLSO(), f)
-    expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_PAGO_SIN_VERIFICAR })
+    expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, pspReference: R_FALLIDO, message: MENSAJE_PAGO_SIN_VERIFICAR })
     expect(peticiones(f).some((p) => p.metodo === 'POST')).toBe(false)
   })
 
@@ -394,7 +398,7 @@ describe('TRANSACTION_REFUND_REQUESTED encendido', () => {
   it('4xx al crear → REFUND_FAILURE fijo (no se movió dinero), sin el cuerpo de MP', async () => {
     const f = fetchDoble({ pago: () => json(pago()), reembolsar: () => json({ message: 'Payment-too-old-to-be-refunded', cause: [{ code: 2024 }] }, 404) })
     const r = await llamar(ruta, REEMBOLSO(), f)
-    expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_REEMBOLSO_RECHAZADO })
+    expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, pspReference: R_FALLIDO, message: MENSAJE_REEMBOLSO_RECHAZADO })
   })
 
   it.each([
@@ -436,14 +440,14 @@ describe('TRANSACTION_REFUND_REQUESTED encendido', () => {
   it('psp de la preferencia y ningún pago aprobado → REFUND_FAILURE sin pedir nada', async () => {
     const f = fetchDoble({ buscar: () => busqueda(pago({ status: 'rejected' })) })
     const r = await llamar(ruta, REEMBOLSO(120000, PREF_ID), f)
-    expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_REEMBOLSO_SIN_PAGO })
+    expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, pspReference: R_FALLIDO, message: MENSAJE_REEMBOLSO_SIN_PAGO })
     expect(peticiones(f).some((p) => p.metodo === 'POST')).toBe(false)
   })
 
   it('psp de la preferencia y dos pagos aprobados → REFUND_FAILURE + revisión humana (no se adivina cuál)', async () => {
     const f = fetchDoble({ buscar: () => busqueda(pago({ id: 2 }), pago({ id: 1 })) })
     const r = await llamar(ruta, REEMBOLSO(120000, PREF_ID), f)
-    expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_REEMBOLSO_VARIOS_PAGOS })
+    expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, pspReference: R_FALLIDO, message: MENSAJE_REEMBOLSO_VARIOS_PAGOS })
     expect(r.log.error).toHaveBeenCalledWith(expect.objectContaining({ revisionHumana: true }), expect.any(String))
     expect(peticiones(f).some((p) => p.metodo === 'POST')).toBe(false)
   })
@@ -451,35 +455,35 @@ describe('TRANSACTION_REFUND_REQUESTED encendido', () => {
   it('psp de la preferencia y la búsqueda falla → REFUND_FAILURE «no se pudo identificar», nada se crea', async () => {
     const f = fetchDoble({ buscar: () => json({}, 503) })
     const r = await llamar(ruta, REEMBOLSO(120000, PREF_ID), f)
-    expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_REEMBOLSO_SIN_IDENTIFICAR })
+    expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, pspReference: R_FALLIDO, message: MENSAJE_REEMBOLSO_SIN_IDENTIFICAR })
     expect(peticiones(f).some((p) => p.metodo === 'POST')).toBe(false)
   })
 
   it('psp de la preferencia con un ID de transacción no derivable → REFUND_FAILURE sin red', async () => {
     const f = fetchDoble({})
     const r = await llamar(ruta, { transaction: { id: 'no-es-un-id', pspReference: PREF_ID }, action: { amount: 120000, currency: 'COP' }, idempotencyKey: CLAVE_SALEOR }, f)
-    expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_REEMBOLSO_SIN_PAGO })
+    expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, pspReference: R_FALLIDO, message: MENSAJE_REEMBOLSO_SIN_PAGO })
     expect(f).not.toHaveBeenCalled()
   })
 
   it('importe con decimales reales → REFUND_FAILURE sin red', async () => {
     const f = fetchDoble({})
     const r = await llamar(ruta, REEMBOLSO(100.5), f)
-    expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 100.5, message: MENSAJE_IMPORTE_INVALIDO })
+    expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 100.5, pspReference: R_FALLIDO, message: MENSAJE_IMPORTE_INVALIDO })
     expect(f).not.toHaveBeenCalled()
   })
 
   it('moneda distinta de COP → REFUND_FAILURE sin red', async () => {
     const f = fetchDoble({})
     const r = await llamar(ruta, REEMBOLSO(1000, PAGO_ID, 'USD'), f)
-    expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 1000, message: MENSAJE_MONEDA })
+    expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 1000, pspReference: R_FALLIDO, message: MENSAJE_MONEDA })
     expect(f).not.toHaveBeenCalled()
   })
 
   it('apagada → respuesta fija «no disponible» sin red', async () => {
     const f = fetchDoble({})
     const r = await llamar(ruta, REEMBOLSO(), f, APAGADA)
-    expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, message: MENSAJE_NO_DISPONIBLE })
+    expect(r.body).toEqual({ result: 'REFUND_FAILURE', amount: 120000, pspReference: R_FALLIDO, message: MENSAJE_NO_DISPONIBLE })
     expect(f).not.toHaveBeenCalled()
   })
 
@@ -568,7 +572,7 @@ describe('TRANSACTION_CANCELATION_REQUESTED encendido', () => {
         vencer: () => json({}, 400),
       })
       const r = await llamar(ruta, ANULACION, f)
-      expect(r.body).toEqual({ result: 'CANCEL_FAILURE', amount: 120000, message: MENSAJE_ANULACION_FALLIDA })
+      expect(r.body).toEqual({ result: 'CANCEL_FAILURE', amount: 120000, pspReference: A_FALLIDA, message: MENSAJE_ANULACION_FALLIDA })
       expect(putsPago(f)).toHaveLength(0)
     })
 
@@ -607,35 +611,35 @@ describe('TRANSACTION_CANCELATION_REQUESTED encendido', () => {
   ])('M1: %s → no se puede vencer la preferencia: CANCEL_FAILURE sin anular nada', async (_caso, psp) => {
     const f = fetchDoble({ buscar: () => busqueda(pago({ status: 'pending' })), cancelar: () => json(pago({ status: 'cancelled' })), vencer: () => json(PREF_VENCIDA) })
     const r = await llamar(ruta, { ...ANULACION, transaction: { id: TX_ID, pspReference: psp } }, f)
-    expect(r.body).toEqual({ result: 'CANCEL_FAILURE', amount: 120000, message: MENSAJE_ANULACION_FALLIDA })
+    expect(r.body).toEqual({ result: 'CANCEL_FAILURE', amount: 120000, pspReference: A_FALLIDA, message: MENSAJE_ANULACION_FALLIDA })
     expect(peticiones(f).some((p) => p.metodo === 'PUT')).toBe(false)
   })
 
   it.each([['ausente', undefined], ['inválida', 'no válida!']])('H1: idempotencyKey %s → CANCEL_FAILURE sin red', async (_caso, idempotencyKey) => {
     const f = fetchDoble({})
     const r = await llamar(ruta, { ...ANULACION, idempotencyKey }, f)
-    expect(r.body).toEqual({ result: 'CANCEL_FAILURE', amount: 120000, message: MENSAJE_SIN_CLAVE_IDEMPOTENCIA })
+    expect(r.body).toEqual({ result: 'CANCEL_FAILURE', amount: 120000, pspReference: A_FALLIDA, message: MENSAJE_SIN_CLAVE_IDEMPOTENCIA })
     expect(f).not.toHaveBeenCalled()
   })
 
   it('pago aprobado → CANCEL_FAILURE «use un reembolso», sin PUT', async () => {
     const f = fetchDoble({ buscar: () => busqueda(pago({ status: 'approved' }), pago({ id: 2, status: 'pending' })) })
     const r = await llamar(ruta, ANULACION, f)
-    expect(r.body).toEqual({ result: 'CANCEL_FAILURE', amount: 120000, message: MENSAJE_ANULACION_COBRADO })
+    expect(r.body).toEqual({ result: 'CANCEL_FAILURE', amount: 120000, pspReference: A_FALLIDA, message: MENSAJE_ANULACION_COBRADO })
     expect(putsPago(f).length > 0).toBe(false)
   })
 
   it.each([[[]], [['authorized']], [['rejected', 'cancelled']]])('sin pagos pending/in_process (%j) → CANCEL_FAILURE, sin PUT', async (estados) => {
     const f = fetchDoble({ buscar: () => busqueda(...estados.map((status, i) => pago({ id: i + 1, status }))) })
     const r = await llamar(ruta, ANULACION, f)
-    expect(r.body).toEqual({ result: 'CANCEL_FAILURE', amount: 120000, message: MENSAJE_ANULACION_SIN_PENDIENTE })
+    expect(r.body).toEqual({ result: 'CANCEL_FAILURE', amount: 120000, pspReference: A_FALLIDA, message: MENSAJE_ANULACION_SIN_PENDIENTE })
     expect(putsPago(f).length > 0).toBe(false)
   })
 
   it('MP no deja el pago en cancelled → CANCEL_FAILURE', async () => {
     const f = fetchDoble({ buscar: () => busqueda(pago({ status: 'pending' })), cancelar: () => json(pago({ status: 'pending' })), vencer: () => json(PREF_VENCIDA) })
     const r = await llamar(ruta, ANULACION, f)
-    expect(r.body).toEqual({ result: 'CANCEL_FAILURE', amount: 120000, message: MENSAJE_ANULACION_FALLIDA })
+    expect(r.body).toEqual({ result: 'CANCEL_FAILURE', amount: 120000, pspReference: A_FALLIDA, message: MENSAJE_ANULACION_FALLIDA })
   })
 
   it.each([
@@ -646,7 +650,7 @@ describe('TRANSACTION_CANCELATION_REQUESTED encendido', () => {
     ['M1: vencer la preferencia sin respuesta', { buscar: () => busqueda(pago({ status: 'pending' })), vencer: () => Promise.reject(new TypeError('fetch failed')), cancelar: () => json(pago({ status: 'cancelled' })) }],
   ] as Array<[string, Red]>)('%s → CANCEL_FAILURE fijo', async (_caso, red) => {
     const r = await llamar(ruta, ANULACION, fetchDoble(red))
-    expect(r.body).toEqual({ result: 'CANCEL_FAILURE', amount: 120000, message: MENSAJE_ANULACION_FALLIDA })
+    expect(r.body).toEqual({ result: 'CANCEL_FAILURE', amount: 120000, pspReference: A_FALLIDA, message: MENSAJE_ANULACION_FALLIDA })
   })
 
   it('dos pagos pendientes: cancela ambos; si uno falla → CANCEL_FAILURE + revisión humana', async () => {
@@ -656,7 +660,7 @@ describe('TRANSACTION_CANCELATION_REQUESTED encendido', () => {
       vencer: () => json(PREF_VENCIDA),
     })
     const r = await llamar(ruta, ANULACION, f)
-    expect(r.body).toEqual({ result: 'CANCEL_FAILURE', amount: 120000, message: MENSAJE_ANULACION_FALLIDA })
+    expect(r.body).toEqual({ result: 'CANCEL_FAILURE', amount: 120000, pspReference: A_FALLIDA, message: MENSAJE_ANULACION_FALLIDA })
     expect(putsPago(f)).toHaveLength(2)
     expect(r.log.error).toHaveBeenCalledWith(expect.objectContaining({ revisionHumana: true }), expect.any(String))
   })
@@ -664,14 +668,57 @@ describe('TRANSACTION_CANCELATION_REQUESTED encendido', () => {
   it('ID de transacción sin la forma esperada → CANCEL_FAILURE sin red', async () => {
     const f = fetchDoble({})
     const r = await llamar(ruta, { ...ANULACION, transaction: { id: 'no-es-un-id', pspReference: '' } }, f)
-    expect(r.body).toEqual({ result: 'CANCEL_FAILURE', amount: 120000, message: MENSAJE_ANULACION_FALLIDA })
+    expect(r.body).toEqual({ result: 'CANCEL_FAILURE', amount: 120000, pspReference: A_FALLIDA, message: MENSAJE_ANULACION_FALLIDA })
     expect(f).not.toHaveBeenCalled()
   })
 
   it('apagada → respuesta fija «no disponible» sin red', async () => {
     const f = fetchDoble({})
     const r = await llamar(ruta, ANULACION, f, APAGADA)
-    expect(r.body).toEqual({ result: 'CANCEL_FAILURE', amount: 120000, message: MENSAJE_NO_DISPONIBLE })
+    expect(r.body).toEqual({ result: 'CANCEL_FAILURE', amount: 120000, pspReference: A_FALLIDA, message: MENSAJE_NO_DISPONIBLE })
+    expect(f).not.toHaveBeenCalled()
+  })
+})
+
+describe('B-2877: pspReference único en los REFUND/CANCEL_FAILURE sin nada creado en Mercado Pago', () => {
+  // Saleor deduplica por (transacción, pspReference, type): dos fallos con psp nulo e importes distintos chocaban
+  // («already exists with different amount») y el operador veía ese error en vez del motivo.
+  it('dos REFUND_FAILURE seguidos (importes distintos) → referencias distintas con el psp de la transacción', async () => {
+    const f = fetchDoble({ pago: () => json(pago({ status: 'pending' })) })
+    const a = (await llamar(RUTAS_WEBHOOKS.transactionRefund, REEMBOLSO(10000), f)).body as Record<string, unknown>
+    const b = (await llamar(RUTAS_WEBHOOKS.transactionRefund, REEMBOLSO(19000), f)).body as Record<string, unknown>
+    expect(a).toMatchObject({ result: 'REFUND_FAILURE', amount: 10000 })
+    expect(b).toMatchObject({ result: 'REFUND_FAILURE', amount: 19000 })
+    expect(a.pspReference).toMatch(new RegExp(`^${PAGO_ID}:reembolso-fallido:[0-9a-f-]{36}$`))
+    expect(b.pspReference).toMatch(new RegExp(`^${PAGO_ID}:reembolso-fallido:[0-9a-f-]{36}$`))
+    expect(a.pspReference).not.toBe(b.pspReference)
+    // No es una referencia sin id: la conciliación nunca la casa con un reembolso de Mercado Pago.
+    expect(pagoDeReferenciaSinId(a.pspReference)).toBeUndefined()
+  })
+
+  it('el REFUND_FAILURE con el id del reembolso rechazado conserva ese psp (sí es de Mercado Pago)', async () => {
+    const f = fetchDoble({ pago: () => json(pago()), reembolsar: () => json({ id: 782, status: 'rejected' }, 201) })
+    const r = await llamar(RUTAS_WEBHOOKS.transactionRefund, REEMBOLSO(), f)
+    expect((r.body as Record<string, unknown>).pspReference).toBe('782')
+  })
+
+  it('dos CANCEL_FAILURE seguidos (importes distintos) → referencias distintas', async () => {
+    const f = fetchDoble({ buscar: () => busqueda(pago({ status: 'approved' })) })
+    const cuerpo = (amount: number) => ({ ...ANULACION, action: { amount, currency: 'COP' } })
+    const a = (await llamar(RUTAS_WEBHOOKS.transactionCancel, cuerpo(10000), f)).body as Record<string, unknown>
+    const b = (await llamar(RUTAS_WEBHOOKS.transactionCancel, cuerpo(19000), f)).body as Record<string, unknown>
+    expect(a).toMatchObject({ result: 'CANCEL_FAILURE', amount: 10000, message: MENSAJE_ANULACION_COBRADO })
+    expect(b).toMatchObject({ result: 'CANCEL_FAILURE', amount: 19000 })
+    expect(a.pspReference).toMatch(/^pref-1:anulacion-fallida:[0-9a-f-]{36}$/)
+    expect(a.pspReference).not.toBe(b.pspReference)
+  })
+
+  it('apagada: dos fallos seguidos también llevan referencias distintas', async () => {
+    const f = fetchDoble({})
+    const a = (await llamar(RUTAS_WEBHOOKS.transactionCancel, ANULACION, f, APAGADA)).body as Record<string, unknown>
+    const b = (await llamar(RUTAS_WEBHOOKS.transactionCancel, ANULACION, f, APAGADA)).body as Record<string, unknown>
+    expect(a.pspReference).toEqual(A_FALLIDA)
+    expect(a.pspReference).not.toBe(b.pspReference)
     expect(f).not.toHaveBeenCalled()
   })
 })
