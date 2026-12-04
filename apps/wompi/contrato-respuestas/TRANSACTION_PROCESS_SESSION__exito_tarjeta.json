@@ -1,0 +1,20 @@
+{
+  "evento": "TRANSACTION_PROCESS_SESSION",
+  "caso": "exito_tarjeta",
+  "respuesta": {
+    "result": "CHARGE_SUCCESS",
+    "amount": 3000,
+    "pspReference": "12084641-1791286722-99200",
+    "actions": [
+      "REFUND"
+    ],
+    "paymentMethodDetails": {
+      "type": "CARD",
+      "name": "Visa crédito",
+      "brand": "Visa",
+      "lastDigits": "4242",
+      "expMonth": 6,
+      "expYear": 2029
+    }
+  }
+}

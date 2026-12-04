@@ -6,6 +6,7 @@ import { camposDeCorrelacion } from '../lib/correlacion.js'
 import { copToCents } from '../lib/money.js'
 import { referenciaParaWompi } from '../lib/referencia.js'
 import { buscarPorReferencia } from '../lib/buscar-por-referencia.js'
+import { conDetalleMedioPago } from '../lib/detalle-medio-pago.js'
 
 /** Mensaje fijo hacia Saleor (B-1060) cuando sin pspReference no se localiza una transacción única en Wompi. */
 const MENSAJE_SIN_PSP_DESCONOCIDO = 'Estado del pago desconocido: se resolverá con el aviso de Wompi o por revisión'
@@ -61,6 +62,8 @@ export async function transactionProcessHandler(req: FastifyRequest, reply: Fast
       amount: action.amount,
       pspReference: transaction.pspReference,
       actions: accionesParaResultado(result),
+      // B-2862: medio de pago (tarjeta/PSE/Nequi…) para la TransactionItem; ausente si Wompi no lo da.
+      ...conDetalleMedioPago(wompiTxn),
     })
   } catch (error) {
     // B-1057: CHARGE_FAILURE es final en Saleor. Un timeout, un fallo de red o un
@@ -108,5 +111,5 @@ async function procesarSinPsp(
   }
   const result = WOMPI_STATUS_MAP[existente.status] ?? 'CHARGE_ACTION_REQUIRED'
   log.info({ pspReference: existente.id, estadoWompi: existente.status, result }, 'Transacción localizada en Wompi por reference')
-  return reply.send({ result, amount, pspReference: existente.id, actions: accionesParaResultado(result) })
+  return reply.send({ result, amount, pspReference: existente.id, actions: accionesParaResultado(result), ...conDetalleMedioPago(existente) })
 }

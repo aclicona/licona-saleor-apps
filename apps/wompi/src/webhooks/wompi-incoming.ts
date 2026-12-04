@@ -13,6 +13,7 @@ import { resumenPago } from '../lib/resumen-pago.js'
 import { eventoFresco, motivoDeDiscrepancia } from '../lib/contraste-wompi.js'
 import { wompiClient } from '../lib/wompi-client.js'
 import { WompiHttpError } from '../lib/wompi-error.js'
+import { detalleMedioPago, entradaDetalleMedioPago } from '../lib/detalle-medio-pago.js'
 import { reembolsoActualizado } from './refund-updated.js'
 
 /**
@@ -239,6 +240,8 @@ export async function wompiIncomingHandler(req: FastifyRequest, reply: FastifyRe
     return rechazarPorContraste(reply, log, discrepancia, txn.status, importeCop)
   }
 
+  // B-2862: el medio sale de la transacción REAL (contrastada), no del cuerpo del evento.
+  const paymentMethodDetails = entradaDetalleMedioPago(detalleMedioPago(real))
   let resultado
   try {
     resultado = await reportTransactionEvent({
@@ -251,6 +254,7 @@ export async function wompiIncomingHandler(req: FastifyRequest, reply: FastifyRe
       amount: importeCop,
       pspReference: txn.id,
       message: `Wompi: ${txn.status}`,
+      ...(paymentMethodDetails ? { paymentMethodDetails } : {}),
     })
   } catch (error) {
     const clasificacion = clasificarFalloSaleor(error)

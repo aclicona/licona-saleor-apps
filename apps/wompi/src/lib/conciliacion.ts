@@ -6,6 +6,7 @@ import type { AccionTransaccion } from './acciones.js'
 import { CODIGO_IMPORTE_INCONSISTENTE, CODIGO_TRANSACCION_INEXISTENTE } from './saleor-errors.js'
 import type { SaleorTransactionEventType, TransactionEventReportResult } from './saleor-client.js'
 import { WOMPI_TO_SALEOR } from '../webhooks/wompi-incoming.js'
+import { detalleMedioPago, entradaDetalleMedioPago, type EntradaDetalleMedioPago } from './detalle-medio-pago.js'
 import {
   conciliarSolicitudesPendientes,
   type LectorSolicitudesSaleor,
@@ -38,6 +39,9 @@ export interface TransaccionConciliable {
   status: string
   reference: string
   amount_in_cents: number
+  /** B-2862: medio de pago, si el listado lo trae (dato externo sin validar; lo filtra `detalleMedioPago`). */
+  payment_method_type?: unknown
+  payment_method?: unknown
 }
 
 export interface VentanaConsulta {
@@ -59,6 +63,7 @@ export interface ReportadorSaleor {
     message?: string
     /** Omitido: `accionesParaEvento(type)`. `INFO` nunca lo envía (es destructivo en Saleor). */
     availableActions?: AccionTransaccion[] | null
+    paymentMethodDetails?: EntradaDetalleMedioPago
   }): Promise<TransactionEventReportResult>
 }
 
@@ -160,6 +165,8 @@ export async function conciliarTransaccionesWompi(deps: {
       continue
     }
 
+    // B-2862: también con `alreadyProcessed` Saleor guarda el medio, así que esta pasada rellena las de la ventana.
+    const paymentMethodDetails = entradaDetalleMedioPago(detalleMedioPago(txn))
     try {
       const res = await saleor.reportar({
         transactionId,
@@ -167,6 +174,7 @@ export async function conciliarTransaccionesWompi(deps: {
         amount: importeCop,
         pspReference: txn.id,
         message: `Wompi: ${txn.status}`,
+        ...(paymentMethodDetails ? { paymentMethodDetails } : {}),
       })
 
       if (res.errors.length > 0) {

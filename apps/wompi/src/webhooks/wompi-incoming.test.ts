@@ -357,6 +357,28 @@ describe('wompiIncomingHandler — contraste con la API de Wompi y frescura (B-1
     return { captura, log }
   }
 
+  it('informa el medio de pago de la transacción REAL de Wompi (B-2862)', async () => {
+    reportTransactionEventMock.mockResolvedValue(resultadoOk())
+    getTransactionMock.mockResolvedValue(
+      txnReal({ payment_method_type: 'CARD', payment_method: { extra: { brand: 'VISA', last_four: '4242', card_type: 'CREDIT' } } }),
+    )
+
+    await procesar()
+
+    expect(reportTransactionEventMock).toHaveBeenCalledWith(
+      expect.objectContaining({ paymentMethodDetails: { card: { name: 'Visa crédito', brand: 'Visa', lastDigits: '4242' } } }),
+    )
+  })
+
+  it('sin medio en la transacción real no manda paymentMethodDetails', async () => {
+    reportTransactionEventMock.mockResolvedValue(resultadoOk())
+    getTransactionMock.mockResolvedValue(txnReal())
+
+    await procesar()
+
+    expect(reportTransactionEventMock.mock.calls[0][0]).not.toHaveProperty('paymentMethodDetails')
+  })
+
   it('caso legítimo: consulta la transacción por id y reporta', async () => {
     reportTransactionEventMock.mockResolvedValue(resultadoOk())
     getTransactionMock.mockResolvedValue(txnReal())

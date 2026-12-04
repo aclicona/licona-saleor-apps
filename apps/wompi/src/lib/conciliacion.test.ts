@@ -49,6 +49,19 @@ describe('conciliarTransaccionesWompi', () => {
     expect(log.error).not.toHaveBeenCalled()
   })
 
+  it('re-reporta con el medio de pago de la transacción listada (B-2862: rellena también las ya reportadas)', async () => {
+    const s = saleor({ alreadyProcessed: true })
+    const conMedio = { ...txn(), payment_method_type: 'NEQUI' }
+    await conciliarTransaccionesWompi({ wompi: fuente([conMedio]), saleor: s, ventana: VENTANA, log: crearLog() })
+    expect(s.reportar).toHaveBeenCalledWith(expect.objectContaining({ paymentMethodDetails: { other: { name: 'Nequi' } } }))
+  })
+
+  it('sin medio en la transacción listada no manda paymentMethodDetails', async () => {
+    const s = saleor()
+    await conciliarTransaccionesWompi({ wompi: fuente([txn()]), saleor: s, ventana: VENTANA, log: crearLog() })
+    expect(vi.mocked(s.reportar).mock.calls[0][0]).not.toHaveProperty('paymentMethodDetails')
+  })
+
   it('falta en Saleor → re-reporta con el mismo contrato que el webhook y lo avisa como señal de entrega perdida', async () => {
     const log = crearLog()
     const s = saleor({ alreadyProcessed: false })

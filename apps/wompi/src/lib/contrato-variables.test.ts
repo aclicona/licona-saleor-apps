@@ -74,9 +74,9 @@ beforeEach(() => {
 // ─── Caminos que llaman a la mutación ────────────────────────────────────────
 
 /** Webhook entrante de Wompi → `reportTransactionEvent` real. */
-async function porWebhookEntrante(status: string): Promise<void> {
+async function porWebhookEntrante(status: string, medioReal: Record<string, unknown> = {}): Promise<void> {
   const body = { event: 'transaction.updated', data: { transaction: { id: PSP_WOMPI, status, reference: REFERENCIA_SALEOR, amount_in_cents: CENTAVOS } } }
-  wompiConfirma.transaccion = body.data.transaction
+  wompiConfirma.transaccion = { ...body.data.transaction, ...medioReal }
   const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), fatal: vi.fn(), child: vi.fn() }
   log.child.mockReturnValue(log)
   const reply = { status: () => reply, send: () => reply }
@@ -84,8 +84,8 @@ async function porWebhookEntrante(status: string): Promise<void> {
 }
 
 /** Conciliación periódica de transacciones del listado de Wompi. */
-async function porConciliacion(status: string): Promise<void> {
-  const txn = { id: PSP_WOMPI, status, reference: REFERENCIA_SALEOR, amount_in_cents: CENTAVOS }
+async function porConciliacion(status: string, medio: Record<string, unknown> = {}): Promise<void> {
+  const txn = { id: PSP_WOMPI, status, reference: REFERENCIA_SALEOR, amount_in_cents: CENTAVOS, ...medio }
   await conciliarTransaccionesWompi({
     wompi: { listarTransacciones: () => Promise.resolve([txn]) },
     saleor: { reportar: reportTransactionEvent },
@@ -138,6 +138,17 @@ const CASOS: Caso[] = [
   // Conciliación de transacciones: mismo mapa, otro camino de código.
   { caso: 'conciliacion_aprobada', ejecutar: () => porConciliacion('APPROVED') },
   { caso: 'conciliacion_rechazada', ejecutar: () => porConciliacion('DECLINED') },
+
+  // B-2862: medio de pago (PaymentMethodDetailsInput `card` / `other`) desde la transacción de Wompi.
+  {
+    caso: 'webhook_aprobada_tarjeta',
+    ejecutar: () =>
+      porWebhookEntrante('APPROVED', {
+        payment_method_type: 'CARD',
+        payment_method: { type: 'CARD', extra: { brand: 'VISA', last_four: '4242', card_type: 'CREDIT', exp_month: '06', exp_year: '29' } },
+      }),
+  },
+  { caso: 'conciliacion_aprobada_pse', ejecutar: () => porConciliacion('APPROVED', { payment_method_type: 'PSE' }) },
 
   // Cierre de solicitudes pendientes (B-1083 anulaciones, B-1077 reembolsos).
   { caso: 'reembolso_exito', ejecutar: () => cerrarSolicitudes('REFUND_REQUEST', PSP_REEMBOLSO, politicaReembolsos(wompiReembolsos('APPROVED'))) },

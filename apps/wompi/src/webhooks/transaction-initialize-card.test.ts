@@ -74,6 +74,15 @@ describe('transaction-initialize — CARD', () => {
     expect(respuesta.result).toBe('CHARGE_ACTION_REQUIRED')
   })
 
+  it('informa a Saleor el medio de pago de la transacción creada (B-2862)', async () => {
+    createTransaction.mockResolvedValueOnce({
+      id: 'wompi-1', status: 'PENDING', reference: 'r', amount_in_cents: 12_000_000, currency: 'COP', redirect_url: 'https://x',
+      payment_method_type: 'CARD', payment_method: { type: 'CARD', extra: { brand: 'VISA', last_four: '4242', card_type: 'CREDIT' } },
+    } as unknown as WompiTransaction)
+    const { respuesta } = await ejecutar({ method: 'CARD', token: TOKEN })
+    expect(respuesta.paymentMethodDetails).toEqual({ type: 'CARD', name: 'Visa crédito', brand: 'Visa', lastDigits: '4242' })
+  })
+
   it('usa 1 cuota si no vienen', async () => {
     await ejecutar({ method: 'CARD', token: TOKEN })
     expect(createTransaction.mock.calls[0][0].paymentMethod).toEqual({ type: 'CARD', token: TOKEN, installments: 1 })

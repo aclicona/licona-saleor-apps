@@ -13,6 +13,7 @@ import { esRechazoDefinitivo, esReferenciaDuplicada } from '../lib/wompi-error.j
 import { PLAZO_GLOBAL_MS } from '../lib/plazo.js'
 import { comprobarSegundoCobro } from '../lib/guardia-segundo-cobro.js'
 import { buscarPorReferencia } from '../lib/buscar-por-referencia.js'
+import { conDetalleMedioPago } from '../lib/detalle-medio-pago.js'
 
 /** Mensajes fijos hacia Saleor (B-1060): el texto del error real va solo al log. */
 const MENSAJE_SIN_TRANSACCION = 'No se pudo iniciar el pago con Wompi'
@@ -220,6 +221,8 @@ export async function transactionInitializeHandler(req: FastifyRequest, reply: F
       pspReference: wompiTxn.id,
       actions: accionesParaResultado(result),
       data: { redirectUrl, wompiTransactionId: wompiTxn.id },
+      // B-2862: medio de pago para la TransactionItem; ausente si la respuesta de Wompi no lo trae.
+      ...conDetalleMedioPago(wompiTxn),
     })
   } catch (error) {
     // Antes de crear no hay transacción en Wompi: el fallo es cierto.
@@ -258,6 +261,7 @@ export async function transactionInitializeHandler(req: FastifyRequest, reply: F
         amount: action.amount,
         pspReference: existente.id,
         actions: accionesParaResultado(result),
+        ...conDetalleMedioPago(existente),
         // Sin URL del banco, `redirectUrl` es la que mandamos al crear (/checkout/orden/<id>): pago.vue la necesita
         // también con CHARGE_SUCCESS, o muestra INCOMPLETE_RESPONSE a un comprador que ya pagó.
         ...(result !== 'CHARGE_FAILURE'

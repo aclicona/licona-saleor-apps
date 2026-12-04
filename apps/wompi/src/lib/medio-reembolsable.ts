@@ -20,7 +20,7 @@ export interface MedioConsultado {
 const MAX_VALOR = 30
 
 /** Nombre legible de los medios conocidos; cualquier otro se muestra con su valor saneado. */
-const NOMBRES = new Map([
+export const NOMBRES = new Map([
   ['PSE', 'PSE'],
   ['NEQUI', 'Nequi'],
   ['BANCOLOMBIA_TRANSFER', 'Botón Bancolombia'],
@@ -29,7 +29,7 @@ const NOMBRES = new Map([
 const TARJETA_DEBITO = 'tarjeta débito'
 
 /** Texto externo reducido a [A-Z0-9_] y 30 caracteres; `undefined` si no es texto o queda vacío. */
-function sanear(valor: unknown): string | undefined {
+export function sanear(valor: unknown): string | undefined {
   if (typeof valor !== 'string') return undefined
   return valor.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, MAX_VALOR) || undefined
 }

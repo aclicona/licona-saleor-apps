@@ -384,3 +384,35 @@ coincida con el evento en **id, reference, estado, importe y moneda COP** (`lib/
 La ventana (`VENTANA_FRESCURA_EVENTO_MS`) es holgada sobre los reintentos de Wompi (~24 h); un evento legítimo más
 viejo lo recupera la conciliación periódica. Un evento APPROVED cuyo estado real ya cambió (p. ej. a VOIDED) se
 rechaza: el evento VOIDED posterior es el que informa a Saleor.
+
+## Medio de pago en Saleor (B-2862)
+
+La App informa a Saleor el medio de cada transacción para que el Dashboard lo muestre (p. ej. «Visa crédito ···4242»
+o «PSE»). El mapeo es `lib/detalle-medio-pago.ts`, puro, sobre la transacción de Wompi (`payment_method_type` y
+`payment_method.extra`):
+
+| Wompi | Saleor (`paymentMethodDetails`) |
+|---|---|
+| `CARD` | `type: CARD`, `name` «<Marca> crédito/débito» (o «Tarjeta»), `brand`, `lastDigits` (`last_four`), `expMonth`, `expYear` (`"29"` → 2029) |
+| `PSE`, `NEQUI`, `BANCOLOMBIA_TRANSFER`, `BANCOLOMBIA_QR`, `DAVIPLATA`… | `type: OTHER`, `name` legible («PSE», «Nequi», «Botón Bancolombia»…) |
+| Otro valor | `type: OTHER`, `name` = el valor saneado (`[A-Z0-9_]`, 30 caracteres) |
+| Sin `payment_method_type` ni `payment_method.type` | no se envía nada (la respuesta queda como antes) |
+
+Dónde viaja:
+- **Respuestas de sesión** (`transaction-initialize`, `transaction-process`, también la transacción localizada por
+  `reference`): campo `paymentMethodDetails` (fork: `TransactionSessionBaseSchema` en
+  `saleor/webhook/response_schemas/transaction.py`).
+- **`transactionEventReport`** (webhook entrante, con la transacción REAL contrastada, y conciliación periódica): variable
+  `paymentMethodDetails: PaymentMethodDetailsInput` (`{ card }` u `{ other }`). Saleor la aplica **también con
+  `alreadyProcessed: true`** (`transaction_event_report.py`), así que cada pasada de la conciliación rellena el medio
+  de las transacciones finales de su ventana (24 h por defecto, hasta 7 días con `WOMPI_CONCILIACION_VENTANA_MINUTOS`)
+  sin crear eventos nuevos. Las anteriores a la ventana no se rellenan solas.
+
+**Un dato fuera de esquema tumba todo**: en la sesión Saleor descarta la respuesta entera y en el reporte la
+mutación falla con `INVALID` (un `CHARGE_SUCCESS` sin registrar). Por eso cada dato se valida contra los límites del
+fork (`name` ≤ 256, `brand` ≤ 40, `lastDigits` 4 dígitos, `expMonth` 1–12, `expYear` 2000–9999) y lo que no cumple se
+omite. Los contratos `TRANSACTION_PROCESS_SESSION__exito_tarjeta` / `__localizada_aprobada_pse` y
+`contrato-variables/webhook_aprobada_tarjeta` / `conciliacion_aprobada_pse` fijan la forma.
+
+**El proveedor («Wompi») no viaja**: ni la respuesta de sesión ni `transactionEventReport` aceptan el `name` de la
+transacción; solo `transactionCreate`/`transactionUpdate` lo admiten, y la App no los usa.

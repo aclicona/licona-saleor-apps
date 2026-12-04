@@ -59,6 +59,34 @@ describe('transactionProcessHandler — actions (B-432)', () => {
   })
 })
 
+describe('transactionProcessHandler — medio de pago para Saleor (B-2862)', () => {
+  it('con la transacción de Wompi responde paymentMethodDetails de la tarjeta', async () => {
+    const getTransaction = vi.fn().mockResolvedValue({
+      status: 'APPROVED',
+      payment_method_type: 'CARD',
+      payment_method: { extra: { brand: 'MASTERCARD', last_four: '5100', card_type: 'DEBIT', exp_month: '01', exp_year: '30' } },
+    })
+    vi.mocked(wompiClient).mockReturnValue({ getTransaction } as unknown as ReturnType<typeof wompiClient>)
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), child: vi.fn() }
+    log.child.mockReturnValue(log)
+    const req = { rawBody: '{}', body: { transaction: { id: 'T', pspReference: 'wompi-1' }, action: { amount: 100 } }, headers: {}, log } as unknown as FastifyRequest
+    let payload: any
+    const reply = { status: () => reply, send: (p: unknown) => ((payload = p), reply) }
+    await transactionProcessHandler(req, reply as unknown as FastifyReply)
+    expect(payload).toMatchObject({
+      result: 'CHARGE_SUCCESS',
+      paymentMethodDetails: { type: 'CARD', name: 'Mastercard débito', brand: 'Mastercard', lastDigits: '5100', expMonth: 1, expYear: 2030 },
+    })
+  })
+  it('sin medio en la transacción de Wompi la respuesta no lleva paymentMethodDetails', async () => {
+    expect((await correr('APPROVED')).payload).not.toHaveProperty('paymentMethodDetails')
+  })
+  it('hallada por reference (sin psp) también informa el medio', async () => {
+    const { payload } = await correr('APPROVED', '', [hallada('APPROVED', { payment_method_type: 'PSE' })])
+    expect(payload).toMatchObject({ result: 'CHARGE_SUCCESS', paymentMethodDetails: { type: 'OTHER', name: 'PSE' } })
+  })
+})
+
 describe('transactionProcessHandler — fallo transitorio al consultar Wompi (B-1057)', () => {
   it('si getTransaction lanza responde CHARGE_ACTION_REQUIRED (no CHARGE_FAILURE) sin filtrar el error', async () => {
     const timeout = Object.assign(new Error('timeout secreto-interno'), { name: 'AbortError' })

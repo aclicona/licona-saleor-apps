@@ -1,5 +1,6 @@
 import { GraphQLClient, gql } from 'graphql-request'
 import { accionesParaEvento, type AccionTransaccion } from './acciones.js'
+import type { EntradaDetalleMedioPago } from './detalle-medio-pago.js'
 
 const TRANSACTION_EVENT_REPORT = gql`
   mutation TransactionEventReport(
@@ -9,6 +10,7 @@ const TRANSACTION_EVENT_REPORT = gql`
     $pspReference: String!
     $message: String
     $availableActions: [TransactionActionEnum!]
+    $paymentMethodDetails: PaymentMethodDetailsInput
   ) {
     transactionEventReport(
       id: $transactionId
@@ -17,6 +19,7 @@ const TRANSACTION_EVENT_REPORT = gql`
       pspReference: $pspReference
       message: $message
       availableActions: $availableActions
+      paymentMethodDetails: $paymentMethodDetails
     ) {
       alreadyProcessed
       transaction { id }
@@ -117,6 +120,12 @@ export async function reportTransactionEvent(params: {
   message?: string
   /** Omitido → `accionesParaEvento(type)`. Para `INFO` se ignora: la variable no viaja (Saleor sobrescribe las acciones si no es null). */
   availableActions?: AccionTransaccion[] | null
+  /**
+   * B-2862: medio de pago (`entradaDetalleMedioPago`). Omitido → la variable no viaja y Saleor conserva el medio
+   * guardado. Saleor lo aplica también con `alreadyProcessed` (`transaction_event_report.py`), así que re-reportar
+   * un evento existente rellena el medio de transacciones anteriores.
+   */
+  paymentMethodDetails?: EntradaDetalleMedioPago
 }): Promise<TransactionEventReportResult> {
   const client = crearClienteSaleor()
 
@@ -129,6 +138,7 @@ export async function reportTransactionEvent(params: {
       pspReference: params.pspReference,
       message: params.message,
       availableActions: accionesDeclaradas(params),
+      paymentMethodDetails: params.paymentMethodDetails,
     },
     signal: AbortSignal.timeout(TIMEOUT_SALEOR_MS),
   })

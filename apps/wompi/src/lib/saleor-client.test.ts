@@ -104,6 +104,29 @@ describe('reportTransactionEvent: availableActions', () => {
   })
 })
 
+describe('reportTransactionEvent: paymentMethodDetails (B-2862)', () => {
+  const base = { transactionId: 'T1', type: 'CHARGE_SUCCESS' as const, amount: 100, pspReference: 'p', message: 'm' }
+  beforeEach(() => {
+    request.mockReset()
+    request.mockResolvedValue({ transactionEventReport: { alreadyProcessed: false, transaction: { id: 'T1' }, errors: [] } })
+    process.env.SALEOR_API_URL = 'https://saleor.test/graphql/'
+    process.env.SALEOR_APP_TOKEN = 'tok'
+  })
+
+  it('declara la variable en el documento y la envía', async () => {
+    await reportTransactionEvent({ ...base, paymentMethodDetails: { other: { name: 'PSE' } } })
+    const { document, variables } = request.mock.calls[0][0]
+    expect(String(document)).toContain('$paymentMethodDetails: PaymentMethodDetailsInput')
+    expect(String(document)).toContain('paymentMethodDetails: $paymentMethodDetails')
+    expect(variables.paymentMethodDetails).toEqual({ other: { name: 'PSE' } })
+  })
+
+  it('sin detalle la variable no viaja (Saleor no toca el medio guardado)', async () => {
+    await reportTransactionEvent(base)
+    expect(JSON.stringify(request.mock.calls[0][0].variables)).not.toContain('paymentMethodDetails')
+  })
+})
+
 describe('obtenerTransaccionesDelCheckout (B-2616)', () => {
   beforeEach(() => {
     rawRequest.mockReset()

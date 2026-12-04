@@ -1,0 +1,16 @@
+{
+  "evento": "TRANSACTION_PROCESS_SESSION",
+  "caso": "localizada_aprobada_pse",
+  "respuesta": {
+    "result": "CHARGE_SUCCESS",
+    "amount": 120000,
+    "pspReference": "wompi-txn-12345",
+    "actions": [
+      "REFUND"
+    ],
+    "paymentMethodDetails": {
+      "type": "OTHER",
+      "name": "PSE"
+    }
+  }
+}

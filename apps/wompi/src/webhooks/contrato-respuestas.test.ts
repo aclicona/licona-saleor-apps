@@ -118,6 +118,29 @@ const CASOS: Caso[] = [
     body: { transaction: { ...TRANSACCION, pspReference: '' }, action: { amount: 120_000 } },
     cliente: { findTransactionsByReference: () => Promise.resolve([txnWompi('APPROVED')]) },
   },
+  // B-2862: paymentMethodDetails (tarjeta → CARD con marca/últimos 4/vencimiento; otros → OTHER con nombre).
+  {
+    evento: 'TRANSACTION_PROCESS_SESSION',
+    caso: 'exito_tarjeta',
+    handler: transactionProcessHandler,
+    body: { transaction: TRANSACCION, action: ACCION },
+    cliente: {
+      getTransaction: () =>
+        Promise.resolve(
+          txnWompi('APPROVED', {
+            payment_method_type: 'CARD',
+            payment_method: { type: 'CARD', extra: { brand: 'VISA', last_four: '4242', card_type: 'CREDIT', exp_month: '06', exp_year: '29' } },
+          }),
+        ),
+    },
+  },
+  {
+    evento: 'TRANSACTION_PROCESS_SESSION',
+    caso: 'localizada_aprobada_pse',
+    handler: transactionProcessHandler,
+    body: { transaction: { ...TRANSACCION, pspReference: '' }, action: { amount: 120_000 } },
+    cliente: { findTransactionsByReference: () => Promise.resolve([txnWompi('APPROVED', { payment_method_type: 'PSE' })]) },
+  },
   { evento: 'TRANSACTION_PROCESS_SESSION', caso: 'desconocido', handler: transactionProcessHandler, body: { transaction: TRANSACCION, action: ACCION }, cliente: { getTransaction: () => Promise.reject(rechazo(503)) } },
 
   { evento: 'TRANSACTION_CHARGE_REQUESTED', caso: 'exito', handler: transactionChargeHandler, body: { transaction: TRANSACCION, action: ACCION }, cliente: {} },

@@ -1,7 +1,7 @@
 {
   "mutacion": "transactionEventReport",
   "caso": "webhook_error",
-  "documento": "mutation TransactionEventReport( $transactionId: ID! $type: TransactionEventTypeEnum! $amount: PositiveDecimal! $pspReference: String! $message: String $availableActions: [TransactionActionEnum!] ) { transactionEventReport( id: $transactionId type: $type amount: $amount pspReference: $pspReference message: $message availableActions: $availableActions ) { alreadyProcessed transaction { id } errors { field message code } } }",
+  "documento": "mutation TransactionEventReport( $transactionId: ID! $type: TransactionEventTypeEnum! $amount: PositiveDecimal! $pspReference: String! $message: String $availableActions: [TransactionActionEnum!] $paymentMethodDetails: PaymentMethodDetailsInput ) { transactionEventReport( id: $transactionId type: $type amount: $amount pspReference: $pspReference message: $message availableActions: $availableActions paymentMethodDetails: $paymentMethodDetails ) { alreadyProcessed transaction { id } errors { field message code } } }",
   "variables": {
     "transactionId": "VHJhbnNhY3Rpb25JdGVtOmEyMGVkNTc2LTNkOGMtNDliMi1iZGUzLTgwYzA3NmExNzUzYg==",
     "type": "CHARGE_FAILURE",
