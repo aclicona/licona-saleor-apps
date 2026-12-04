@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { type FetchFn, MercadoPagoClient, TIMEOUT_MERCADOPAGO_MS, URL_API_MERCADOPAGO, formatearFechaMercadoPago } from './cliente.js'
+import { type FetchFn, MercadoPagoClient, TIMEOUT_MERCADOPAGO_MS, TIPOS_DE_PAGO_EXCLUIDOS, URL_API_MERCADOPAGO, formatearFechaMercadoPago } from './cliente.js'
 import { MercadoPagoBusquedaIncompleta, MercadoPagoHttpError, MercadoPagoRespuestaInvalida, MercadoPagoSinRespuesta, esRechazoDefinitivo } from './error.js'
 
 // Token ficticio evidente: nunca uno real.
@@ -70,7 +70,19 @@ describe('MercadoPagoClient.crearPreferencia — POST /checkout/preferences (Che
       auto_return: 'approved',
       expires: true,
       expiration_date_to: '2026-12-03T05:30:00.000-05:00',
+      payment_methods: { excluded_payment_types: [{ id: 'ticket' }, { id: 'atm' }] },
     })
+  })
+
+  it('excluye los pagos en efectivo (ticket, atm) y deja PSE y tarjetas (B-2824)', async () => {
+    const { cliente, fetchFn } = clienteCon(json(PREFERENCIA_OK, 201))
+    await cliente.crearPreferencia(PARAMS_PREFERENCIA)
+    const { cuerpo } = llamada(fetchFn)
+    const excluidos = (cuerpo as { payment_methods: { excluded_payment_types: { id: string }[] } }).payment_methods.excluded_payment_types.map((t) => t.id)
+    expect(excluidos).toEqual(expect.arrayContaining(['ticket', 'atm']))
+    for (const permitido of ['bank_transfer', 'credit_card', 'debit_card', 'prepaid_card']) expect(excluidos).not.toContain(permitido)
+    expect(cuerpo).not.toHaveProperty('payment_methods.excluded_payment_methods')
+    expect(TIPOS_DE_PAGO_EXCLUIDOS).toEqual(['ticket', 'atm'])
   })
 
   it('sin urlsRetorno no envía back_urls ni auto_return', async () => {

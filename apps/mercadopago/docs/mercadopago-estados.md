@@ -34,7 +34,18 @@ cURL de todas las referencias de abajo).
 
 - Campos que enviamos: `items[]` (`title`, `quantity`, `unit_price`, `currency_id`), `external_reference`,
   `notification_url`, `back_urls` (`success`, `pending`, `failure`), `auto_return` (`approved` o `all`), `expires`,
-  `expiration_date_to`. La referencia los marca todos como opcionales.
+  `expiration_date_to`, `payment_methods.excluded_payment_types`. La referencia los marca todos como opcionales.
+- **Sin pagos en efectivo (B-2824, decisión de Andrés del 2026-12-04).** Se envía
+  `payment_methods: {excluded_payment_types: [{id: "ticket"}, {id: "atm"}]}` (constante `TIPOS_DE_PAGO_EXCLUIDOS`
+  de `cliente.ts`): Checkout Pro no ofrece Efecty ni pago en cajero. Motivo: un pago en efectivo puede quedar
+  `pending` días tras vencer la preferencia y complica evitar cobros dobles. PSE (`bank_transfer`) y tarjetas siguen.
+  Fuente (consulta del 2026-12-04): REF`create-preference/post.md` documenta `payment_methods.excluded_payment_types`
+  («Payment types excluded from the payment process. The payment types included here will not be available at
+  checkout»), array de objetos con `id`; su ejemplo excluye `{"id": "ticket"}`. **`[NV]` `atm`:** no figura en el enum
+  de `payment_type_id` de REF`get-payment/get.md` para Colombia (solo `ticket`, `bank_transfer`, `credit_card`,
+  `debit_card`, `prepaid_card`, `digital_wallet`, `crypto_transfer`); se excluye por si MP lo usa en Colombia. Si la
+  API rechazara crear la preferencia por ese id (400), quitar `atm` de la constante: la primera preferencia en la
+  cuenta de pruebas lo dirá.
 - `external_reference`: **máximo 64 caracteres, solo letras, números, `-` y `_`**. El cliente lo valida antes de
   enviar (y también en la búsqueda). Implicación para la parte 3: la referencia derivada del id de transacción de
   Saleor tiene que caber en esa regla.
@@ -211,7 +222,9 @@ inversa `transactionIdDesdeReferencia` reconstruye el ID byte a byte; nunca lanz
    vigencia 30 min y `X-Idempotency-Key: preferencia-<referencia>` (determinista por transacción).
    **No se envía `date_of_expiration`** (la vigencia de los pagos en efectivo): `[NV]` no figura en la referencia de
    crear preferencia (consulta del 2026-12-03: solo `expires`, `expiration_date_from`, `expiration_date_to`). Por eso
-   un pago en efectivo puede quedar `pending` días tras vencer la preferencia; la guardia lo cubre (abajo).
+   un pago en efectivo puede quedar `pending` días tras vencer la preferencia; la guardia lo cubre (abajo). Desde
+   B-2824 la preferencia además excluye los pagos en efectivo (`ticket`, `atm`; ver «Crear preferencia»), así que ese
+   caso solo puede venir de preferencias anteriores al cambio; la guardia y la conciliación se mantienen igual.
 4. Éxito → `CHARGE_ACTION_REQUIRED`, `pspReference` = id de la preferencia, `data.url` = `init_point`.
 5. Cualquier fallo al crear (4xx, 5xx, red, plazo, respuesta inválida, URL no https) → `CHARGE_FAILURE`. A
    diferencia de wompi, crear una preferencia no mueve dinero y, si la respuesta no llegó, nadie tiene su
@@ -480,6 +493,8 @@ logs con ids, estados documentados, importes y motivo, nunca el pago ni el reemb
 - `[NV]` Idempotencia de `X-Idempotency-Key` en preferencias y cancelación: no documentada ahí. Si MP la ignora al
   crear preferencias, un reintento crea una segunda preferencia con la misma `external_reference`: sus pagos
   aparecen igual en la búsqueda de `transaction-process`.
+- `[NV]` (B-2824) Que MP acepte `atm` en `payment_methods.excluded_payment_types` en Colombia (no está en el enum de
+  `payment_type_id` de la referencia CO) y que la exclusión oculte de verdad Efecty en el checkout.
 - `[NV]` `date_of_expiration` en preferencias (vigencia de los pagos en efectivo): no documentado en crear preferencia;
   no se envía.
 - `[NV]` Que MP acepte `external_reference` con la forma `saleor-<uuid>` y las `back_urls` con `=` en la ruta (el ID

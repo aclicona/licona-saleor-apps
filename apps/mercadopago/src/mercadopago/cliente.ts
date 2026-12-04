@@ -36,6 +36,14 @@ const ID_PAGO = /^\d{1,30}$/
 /** `external_reference`: máx. 64 caracteres, solo letras, números, `-` y `_` (referencia de crear preferencia). */
 const REFERENCIA_EXTERNA = /^[A-Za-z0-9_-]{1,64}$/
 
+/**
+ * Tipos de pago que Checkout Pro no ofrece (`payment_methods.excluded_payment_types`): los pagos en efectivo
+ * (`ticket` = Efecty y similares; `atm` = pago en cajero). Decisión de Andrés (B-2824, 2026-12-04): fuera al inicio,
+ * porque un pago en efectivo puede quedar `pending` días tras vencer la preferencia y complica evitar cobros dobles.
+ * PSE (`bank_transfer`) y las tarjetas siguen disponibles.
+ */
+export const TIPOS_DE_PAGO_EXCLUIDOS: readonly string[] = Object.freeze(['ticket', 'atm'])
+
 /** Colombia no tiene horario de verano: el desfase es fijo. */
 const DESFASE_COLOMBIA_MS = -5 * 60 * 60 * 1000
 
@@ -202,6 +210,7 @@ export class MercadoPagoClient {
         : {}),
       expires: true,
       expiration_date_to: formatearFechaMercadoPago(params.expiraEn),
+      payment_methods: { excluded_payment_types: TIPOS_DE_PAGO_EXCLUIDOS.map((id) => ({ id })) },
     }
     const json = await this.peticion('/checkout/preferences', { method: 'POST', cuerpo, clave }, plazo)
     return this.validar(esquemaPreferencia, json, 'preferencia')
