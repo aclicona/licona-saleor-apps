@@ -4,6 +4,7 @@
   "respuesta": {
     "result": "REFUND_FAILURE",
     "amount": 3000,
+    "pspReference": "12084641-1791286722-99200:reembolso-fallido:00000000-0000-4000-8000-000000000000",
     "message": "Wompi rechazó la solicitud de reembolso"
   }
 }

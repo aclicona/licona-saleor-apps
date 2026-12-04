@@ -68,6 +68,9 @@ opcional `reembolsos` (misma forma que `anulaciones`); un `errorApi` de anulacio
   `GET /transactions/{pspTx}` por importe y fecha (B-1097, ver «Reembolsos sin id» abajo). Lo ambiguo queda en
   `log.error` (`estadoWompi`: `SIN_ID_AMBIGUO`, `CANDIDATOS_MULTIPLES`, `CONOCIDO_NO_CONSULTABLE`, `SIN_CANDIDATOS`
   vencido, `HTTP_404`) para revisión humana.
+- **Fallidos sin reembolso (B-2863):** un psp `…:reembolso-fallido:<uuid>` es sintético (ver `wompi-estados.md`):
+  nunca se consulta en Wompi ni cuenta como id conocido al casar sin id; un request abierto con él queda sin decidir
+  (`REFERENCIA_FALLIDA`).
 
 ### Aviso INFO en la transacción de Saleor (B-1098)
 

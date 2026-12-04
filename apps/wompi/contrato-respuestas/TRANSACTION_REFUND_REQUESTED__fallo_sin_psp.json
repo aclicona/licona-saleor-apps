@@ -4,6 +4,7 @@
   "respuesta": {
     "result": "REFUND_FAILURE",
     "amount": 3000,
+    "pspReference": "sin-psp:reembolso-fallido:00000000-0000-4000-8000-000000000000",
     "message": "Sin pspReference"
   }
 }

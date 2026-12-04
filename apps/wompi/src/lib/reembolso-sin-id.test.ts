@@ -203,6 +203,25 @@ describe('reembolsos sin id: casado contra refunds[] de la transacción (B-1097)
     })
   })
 
+  it('un REFUND_FAILURE con referencia fallida (B-2863) no cuenta como conocido ni se consulta en Wompi', async () => {
+    const FALLIDA = 'tx-1:reembolso-fallido:0b1c2d3e-0000-4000-8000-000000000000'
+    const t = tx([ev(), ev({ pspReference: FALLIDA }), ev({ type: 'REFUND_FAILURE', pspReference: FALLIDA })])
+    const w = wompi({ refunds: [item(0.1)] })
+    const { r } = await correr(t, w)
+    expect(w.getRefund).not.toHaveBeenCalled()
+    expect(r.cerradasExito).toBe(1)
+  })
+
+  it('un REFUND_REQUEST abierto con referencia fallida (B-2863) no se consulta en Wompi: sin decidir', async () => {
+    const FALLIDA = 'sin-psp:reembolso-fallido:0b1c2d3e-0000-4000-8000-000000000000'
+    const w = wompi({ refunds: [item(0.1)] })
+    const { r, s } = await correr(tx([ev({ pspReference: FALLIDA })]), w)
+    expect(w.getRefund).not.toHaveBeenCalled()
+    expect(w.getTransaction).not.toHaveBeenCalled()
+    expect(r.sinDecidir).toBe(1)
+    expect(cierres(s)).toEqual([])
+  })
+
   it('REFUND_REVERSE no cuenta como conocido', async () => {
     const t = tx([ev(), ev({ type: 'REFUND_REVERSE', pspReference: '999' })])
     const w = wompi({ refunds: [item(0.1)] })

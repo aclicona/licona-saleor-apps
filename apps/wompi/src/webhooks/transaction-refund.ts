@@ -7,7 +7,7 @@ import { camposDeCorrelacion } from '../lib/correlacion.js'
 import { esRechazoDefinitivo, mensajeDeRechazoReembolso, WompiHttpError } from '../lib/wompi-error.js'
 import { clasificarMedio, mensajeMedioNoReembolsable, type MedioConsultado } from '../lib/medio-reembolsable.js'
 import { PLAZO_GLOBAL_MS } from '../lib/plazo.js'
-import { SEPARADOR_REEMBOLSO_SIN_ID } from '../lib/referencia-reembolso.js'
+import { SEPARADOR_REEMBOLSO_SIN_ID, referenciaReembolsoFallido } from '../lib/referencia-reembolso.js'
 
 interface TransactionRefundPayload {
   transaction: { id: string; pspReference: string }
@@ -81,7 +81,13 @@ export async function transactionRefundHandler(req: FastifyRequest, reply: Fasti
   const { transaction, action } = req.body as TransactionRefundPayload
   if (!transaction.pspReference) {
     log.warn('Sin pspReference en el payload: no hay transacción de Wompi que reembolsar')
-    return reply.send({ result: 'REFUND_FAILURE', amount: action.amount, message: 'Sin pspReference' })
+    // B-2863: todo REFUND_FAILURE sin reembolso en Wompi lleva una referencia sintética única (ver referencia-reembolso.ts).
+    return reply.send({
+      result: 'REFUND_FAILURE',
+      amount: action.amount,
+      pspReference: referenciaReembolsoFallido(undefined),
+      message: 'Sin pspReference',
+    })
   }
 
   // Id del reembolso en Wompi, en cuanto se conoce: si algo falla después, el
@@ -100,10 +106,15 @@ export async function transactionRefundHandler(req: FastifyRequest, reply: Fasti
     const consulta = await consultarMedio(cliente, transaction.pspReference, plazo.signal, log)
     if (plazo.restanteMs() <= 0) throw new Error('Plazo global agotado antes de crear el reembolso')
     // Wompi solo reembolsa por API tarjetas de crédito (B-2686): fallo cierto, sin pedir nada. Misma forma que
-    // un rechazo al crear (sin `pspReference`): no hay reembolso en Wompi.
+    // un rechazo al crear (referencia sintética `reembolso-fallido`, B-2863): no hay reembolso en Wompi.
     if (consulta.veredicto === 'no_reembolsable') {
       log.warn({ medio: consulta.medio, amount: action.amount }, 'Medio sin reembolso por API: no se pide a Wompi')
-      return reply.send({ result: 'REFUND_FAILURE', amount: action.amount, message: mensajeMedioNoReembolsable(consulta) })
+      return reply.send({
+        result: 'REFUND_FAILURE',
+        amount: action.amount,
+        pspReference: referenciaReembolsoFallido(transaction.pspReference),
+        message: mensajeMedioNoReembolsable(consulta),
+      })
     }
     creditoConfirmado = consulta.veredicto === 'credito'
     // B-2856: el id de Saleor de la transacción va como etiqueta `references` (V2 de reembolsos de Wompi).
@@ -161,6 +172,7 @@ export async function transactionRefundHandler(req: FastifyRequest, reply: Fasti
       return reply.send({
         result: 'REFUND_FAILURE',
         amount: action.amount,
+        pspReference: referenciaReembolsoFallido(transaction.pspReference),
         message: mensajeDeRechazoReembolso(error, creditoConfirmado),
       })
     }

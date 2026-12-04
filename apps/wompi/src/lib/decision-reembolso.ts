@@ -1,7 +1,7 @@
 import { centsToCop } from './money.js'
 import { PLAZO_GLOBAL_MS } from './plazo.js'
 import { refundsEmbebidos } from './refunds-embebidos.js'
-import { esReferenciaSinId, transaccionDeReferenciaSinId } from './referencia-reembolso.js'
+import { esReferenciaFallida, esReferenciaSinId, transaccionDeReferenciaSinId } from './referencia-reembolso.js'
 import { WompiHttpError } from './wompi-error.js'
 import type { Decision, SolicitudPendiente } from './conciliacion-solicitudes.js'
 import type { EventoTransaccionSaleor } from './saleor-client.js'
@@ -75,12 +75,13 @@ export async function decidirReembolsoConId(
   return decisionPorEstado(String(reembolso.status), importeReembolsoCop(reembolso), s, ahora, margenMin)
 }
 
-/** Psp con id real (no sin-id) de los eventos REFUND_* del mismo importe, deduplicados. */
+/** Psp con id real (no sin-id ni fallido, B-2863) de los eventos REFUND_* del mismo importe, deduplicados. */
 function idsConocidos(eventos: EventoTransaccionSaleor[], importe: number): string[] {
   const ids = new Set<string>()
   for (const e of eventos) {
-    if (!TIPOS_REEMBOLSO.has(e.type) || !e.pspReference || esReferenciaSinId(e.pspReference)) continue
-    if (e.amount === importe) ids.add(e.pspReference)
+    const psp = e.pspReference
+    if (!TIPOS_REEMBOLSO.has(e.type) || !psp || esReferenciaSinId(psp) || esReferenciaFallida(psp)) continue
+    if (e.amount === importe) ids.add(psp)
   }
   return [...ids]
 }

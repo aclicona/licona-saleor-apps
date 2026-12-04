@@ -220,12 +220,24 @@ La anulación pudo aplicarse en Wompi, por eso el estado desconocido no se cierr
 
 | Situación | Respuesta |
 |---|---|
-| La consulta previa demuestra que el medio no admite reembolso por API (B-2686) | `REFUND_FAILURE` con motivo, sin `pspReference` y sin llamar a `/refunds` (ver «Medios no reembolsables y devolución manual») |
-| Wompi devuelve 4xx de validación al crear (excepto 408/429) | `REFUND_FAILURE`; `message` traducido en los 422 conocidos, o «Wompi rechazó la solicitud de reembolso» (más el texto de Wompi si lo trae) |
+| El payload llega sin `pspReference` | `REFUND_FAILURE` («Sin pspReference»), `pspReference` = `sin-psp:reembolso-fallido:<uuid>` (B-2863) |
+| La consulta previa demuestra que el medio no admite reembolso por API (B-2686) | `REFUND_FAILURE` con motivo, `pspReference` = `<pspReference de la transacción>:reembolso-fallido:<uuid>` (B-2863) y sin llamar a `/refunds` (ver «Medios no reembolsables y devolución manual») |
+| Wompi devuelve 4xx de validación al crear (excepto 408/429) | `REFUND_FAILURE`; `message` traducido en los 422 conocidos, o «Wompi rechazó la solicitud de reembolso» (más el texto de Wompi si lo trae); `pspReference` = `<pspReference de la transacción>:reembolso-fallido:<uuid>` (B-2863) |
 | Reembolso `DECLINED`/`ERROR`/`VOIDED`/`CANCELLED` | `REFUND_FAILURE` con `status_message` de Wompi |
 | Timeout, `fetch failed`, 5xx, 408/429 al crear, o Wompi responde sin `id` | sin `result`, `pspReference` = `<pspReference de la transacción>:reembolso-sin-id:<uuid>` (único por petición) |
 | Cualquier fallo al sondear `getRefund` tras crear | sin `result`, `pspReference` = id del reembolso |
 | `PENDING` tras el sondeo | sin `result`, `pspReference` = id del reembolso |
+
+**`pspReference` de los fallos sin reembolso en Wompi (B-2863).** Los tres `REFUND_FAILURE` que no crean nada en
+Wompi (sin `pspReference`, medio no reembolsable, rechazo al crear) llevan una referencia sintética **única por
+solicitud**: `<psp de la transacción>:reembolso-fallido:<uuid>` (`sin-psp:…` si no hay psp;
+`src/lib/referencia-reembolso.ts`). Saleor deduplica los eventos de una transacción por `pspReference` + `type`
+(`payment/utils.py::deduplicate_event`): con el psp nulo, un segundo fallo con **otro importe** chocaba con el
+anterior y el operador veía «The transaction with provided `pspReference` and `type` already exists with different
+amount» en vez del motivo (medido en producción el 2026-12-03: fallos previos de $10.000 y $19.000, intento de
+$1.000). Saleor copia ese psp al `REFUND_REQUEST`, que queda cerrado por el `REFUND_FAILURE` del mismo psp. No es un
+id de Wompi: la conciliación nunca lo consulta ni lo cuenta como reembolso conocido (`esReferenciaFallida`); si un
+request con ese psp apareciera abierto, queda sin decidir (`REFERENCIA_FALLIDA`) para revisión humana.
 
 **Cuerpo del `POST /refunds` — «V2» de Wompi (B-2856).** Desde el 2026-12-01 el sandbox rechaza con
 `422 {"error":{"type":"UNPROCESSABLE","reason":"V1 refund API is not supported in sandbox…"}}` el cuerpo

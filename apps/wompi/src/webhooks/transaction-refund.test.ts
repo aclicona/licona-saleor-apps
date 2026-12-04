@@ -83,6 +83,9 @@ const M1 = (medio: string) =>
   `Wompi no reembolsa por API los pagos con ${medio}: solo los de tarjeta de crédito. No se pidió nada a Wompi ni se movió dinero. Devuelve el dinero al comprador por transferencia y regístralo en el pedido como devolución manual.`
 
 const PREFIJO_SIN_ID = /^12084641-1791286722-99200:reembolso-sin-id:[0-9a-f-]{36}$/
+/** B-2863: todo REFUND_FAILURE sin reembolso en Wompi lleva una referencia sintética única (Saleor deduplica por psp + tipo). */
+const PREFIJO_FALLIDO = /^12084641-1791286722-99200:reembolso-fallido:[0-9a-f-]{36}$/
+const FALLIDO = expect.stringMatching(PREFIJO_FALLIDO)
 
 // El separador es compartido con la conciliación (B-1077): si cambia en un solo sitio, esto falla.
 it('la referencia sin-id usa el separador compartido que reconoce la conciliación', () => {
@@ -173,6 +176,7 @@ describe('transactionRefundHandler — POST /refunds con sondeo (B-432)', () => 
     expect(payload).toEqual({
       result: 'REFUND_FAILURE',
       amount: 3000,
+      pspReference: FALLIDO,
       message: 'Wompi rechazó la solicitud de reembolso',
     })
     expect(JSON.stringify(payload)).not.toContain('secreto-interno')
@@ -185,6 +189,7 @@ describe('transactionRefundHandler — POST /refunds con sondeo (B-432)', () => 
     expect(payload).toEqual({
       result: 'REFUND_FAILURE',
       amount: 3000,
+      pspReference: FALLIDO,
       message: `${M2A} transaction_id: La transacción no está aprobada`,
     })
     expect(JSON.stringify(payload)).not.toContain('secreto-interno')
@@ -365,17 +370,18 @@ describe('transactionRefundHandler — medios que Wompi no reembolsa por API (B-
     const { payload, log } = await correr()
     expect(refundTransaction).not.toHaveBeenCalled()
     expect(getRefund).not.toHaveBeenCalled()
-    expect(payload).toEqual({ result: 'REFUND_FAILURE', amount: 3000, message: M1(medio) })
-    expect(payload).not.toHaveProperty('pspReference')
+    expect(payload).toEqual({ result: 'REFUND_FAILURE', amount: 3000, pspReference: FALLIDO, message: M1(medio) })
     expect((payload.message as string).length).toBeLessThanOrEqual(512)
     expect(log.warn).toHaveBeenCalled()
   })
 
   it('el mismo webhook reintentado responde lo mismo y sigue sin pedir nada (D4)', async () => {
     getTransaction.mockResolvedValue(txn({ payment_method_type: 'PSE' }))
-    const a = (await correr()).payload
-    const b = (await correr()).payload
+    const { pspReference: pspA, ...a } = (await correr()).payload
+    const { pspReference: pspB, ...b } = (await correr()).payload
     expect(b).toEqual(a)
+    // B-2863: cada respuesta es un evento distinto en Saleor; la referencia no se repite.
+    expect(pspA).not.toBe(pspB)
     expect(refundTransaction).not.toHaveBeenCalled()
   })
 
@@ -458,6 +464,7 @@ describe('transactionRefundHandler — 422 de Wompi traducido (B-2686)', () => {
     expect(payload).toEqual({
       result: 'REFUND_FAILURE',
       amount: 3000,
+      pspReference: FALLIDO,
       message: `${M2A} transaction_id: La transacción no está aprobada`,
     })
   })
@@ -502,7 +509,12 @@ describe('transactionRefundHandler — 422 de Wompi traducido (B-2686)', () => {
     const reason = 'V1 refund API is not supported in sandbox'
     refundTransaction.mockRejectedValue(new WompiHttpError('x', 422, { error: { type: 'UNPROCESSABLE', reason } }))
     const { payload } = await correr()
-    expect(payload).toEqual({ result: 'REFUND_FAILURE', amount: 3000, message: `Wompi rechazó la solicitud de reembolso: ${reason}` })
+    expect(payload).toEqual({
+      result: 'REFUND_FAILURE',
+      amount: 3000,
+      pspReference: FALLIDO,
+      message: `Wompi rechazó la solicitud de reembolso: ${reason}`,
+    })
     expect(refundTransaction).toHaveBeenCalledTimes(1)
     expect(getRefund).not.toHaveBeenCalled()
   })
@@ -552,5 +564,61 @@ describe('transactionRefundHandler — la consulta previa dentro del plazo (B-26
     expect(refundTransaction).not.toHaveBeenCalled()
     expect(payload).not.toHaveProperty('result')
     expect(payload.pspReference).toMatch(PREFIJO_SIN_ID)
+  })
+})
+
+describe('transactionRefundHandler — pspReference único en los REFUND_FAILURE sin reembolso (B-2863)', () => {
+  // Saleor deduplica eventos por (transacción, pspReference, type): dos REFUND_FAILURE con psp nulo y distinto
+  // importe chocan («already exists with different amount») y el operador ve ese error en vez del motivo.
+  async function correrCon(body: Record<string, unknown>) {
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), child: vi.fn() }
+    log.child.mockReturnValue(log)
+    const req = { rawBody: '{}', body, headers: {}, log } as unknown as FastifyRequest
+    let payload: any
+    const reply = { status: () => reply, send: (p: unknown) => ((payload = p), reply) }
+    const promesa = transactionRefundHandler(req, reply as unknown as FastifyReply)
+    await vi.runAllTimersAsync()
+    await promesa
+    return payload
+  }
+
+  it('dos fallos sobre la misma transacción (422 y medio no reembolsable, importes distintos) -> referencias distintas', async () => {
+    refundTransaction.mockRejectedValue(new WompiHttpError('x', 422, { error: { type: 'UNPROCESSABLE', reason: 'r' } }))
+    const a = await correrCon({ transaction: { id: 'T', pspReference: PSP }, action: { amount: 10000 } })
+    getTransaction.mockResolvedValue(txn({ payment_method_type: 'PSE', payment_method: {} }))
+    const b = await correrCon({ transaction: { id: 'T', pspReference: PSP }, action: { amount: 19000 } })
+    expect(a).toMatchObject({ result: 'REFUND_FAILURE', amount: 10000 })
+    expect(b).toMatchObject({ result: 'REFUND_FAILURE', amount: 19000 })
+    expect(a.pspReference).toMatch(PREFIJO_FALLIDO)
+    expect(b.pspReference).toMatch(PREFIJO_FALLIDO)
+    expect(a.pspReference).not.toBe(b.pspReference)
+    expect(esReferenciaSinId(a.pspReference)).toBe(false)
+  })
+
+  it('dos 422 seguidos con el mismo importe -> referencias distintas', async () => {
+    refundTransaction.mockRejectedValue(new WompiHttpError('x', 422))
+    const a = (await correr()).payload.pspReference
+    const b = (await correr()).payload.pspReference
+    expect(a).toMatch(PREFIJO_FALLIDO)
+    expect(b).toMatch(PREFIJO_FALLIDO)
+    expect(a).not.toBe(b)
+  })
+
+  it('payload sin pspReference -> REFUND_FAILURE con referencia sin-psp, sin llamar a Wompi', async () => {
+    const payload = await correrCon({ transaction: { id: 'T', pspReference: '' }, action: { amount: 1000 } })
+    expect(payload).toEqual({
+      result: 'REFUND_FAILURE',
+      amount: 1000,
+      pspReference: expect.stringMatching(/^sin-psp:reembolso-fallido:[0-9a-f-]{36}$/),
+      message: 'Sin pspReference',
+    })
+    expect(getTransaction).not.toHaveBeenCalled()
+    expect(refundTransaction).not.toHaveBeenCalled()
+  })
+
+  it('un DECLINED de Wompi sigue llevando el id real del reembolso, no una referencia sintética', async () => {
+    refundTransaction.mockResolvedValue(refund('DECLINED'))
+    const { payload } = await correr()
+    expect(payload.pspReference).toBe('30954')
   })
 })

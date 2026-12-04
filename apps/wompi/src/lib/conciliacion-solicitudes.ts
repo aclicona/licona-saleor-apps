@@ -8,7 +8,7 @@ import type {
   TransaccionConSolicitudes,
 } from './saleor-client.js'
 import { avisarRevisionHumana, motivoDeEstadoWompi } from './aviso-revision-humana.js'
-import { esReferenciaSinId } from './referencia-reembolso.js'
+import { esReferenciaFallida, esReferenciaSinId } from './referencia-reembolso.js'
 import type { WompiTransaction } from './wompi-client.js'
 import { decidirReembolsoConId, decidirReembolsoSinId, type ConsultorWompiReembolsos } from './decision-reembolso.js'
 
@@ -277,9 +277,13 @@ export function politicaReembolsos(
     tipoExito: 'REFUND_SUCCESS',
     tipoFallo: 'REFUND_FAILURE',
     importePendiente: (t) => t.refundPendingAmount,
-    decidir: (s, ahora) =>
-      esReferenciaSinId(s.pspReference)
+    decidir: async (s, ahora) => {
+      // B-2863: una referencia `reembolso-fallido` no es un id de Wompi y su request ya nace cerrado por el
+      // REFUND_FAILURE del mismo psp; si apareciera abierto, revisión humana sin consultar a Wompi.
+      if (esReferenciaFallida(s.pspReference)) return { tipo: 'sin-decidir', estadoWompi: 'REFERENCIA_FALLIDA' }
+      return esReferenciaSinId(s.pspReference)
         ? decidirReembolsoSinId(wompi, s, ahora, margenMin)
-        : decidirReembolsoConId(wompi, s, ahora, margenMin),
+        : decidirReembolsoConId(wompi, s, ahora, margenMin)
+    },
   }
 }
