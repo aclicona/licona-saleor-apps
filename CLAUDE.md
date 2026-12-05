@@ -189,7 +189,7 @@ Ver `apps/<nombre>/.env.example` para la lista completa.
 
 **Variables comunes a todas las apps:**
 - `SALEOR_API_URL` — `http://localhost:8000/graphql/`
-- `APP_API_BASE_URL` — URL pública de esta app (para que Saleor llame de vuelta)
+- `APP_URL` — URL pública de esta app, sin barra final (base del manifiesto: adonde Saleor llama de vuelta)
 - `APL=env` — APL de un solo tenant vía variable de entorno
 - `SALEOR_APP_TOKEN` — se obtiene tras instalar la app en el Dashboard
 - `SALEOR_APP_ID` — idem
