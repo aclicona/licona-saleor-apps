@@ -76,16 +76,29 @@ function tieneResultadoFinal(t: TransaccionDeCheckout, appId: string | undefined
   )
 }
 
+/**
+ * Edad de referencia (B-2802): el evento MÁS ANTIGUO con `pspReference` (el primer rastro del cobro en Wompi) o, si
+ * no hay ninguno, la creación de la transacción. No el último evento: el sondeo lo refrescaría y el TTL nunca vencería.
+ * Con ello una transacción reutilizada por un reintento (misma clave) cuenta desde su primer cobro real.
+ */
+export function inicioDeCobro(t: TransaccionDeCheckout): string {
+  const fechas = t.events
+    .filter((e) => e.pspReference && !Number.isNaN(Date.parse(e.createdAt)))
+    .map((e) => e.createdAt)
+    .sort((a, b) => Date.parse(a) - Date.parse(b))
+  return fechas[0] ?? t.createdAt
+}
+
 export function seleccionarCandidatas(
   transacciones: readonly TransaccionDeCheckout[],
   { miId, appId, ahora, ttlMs }: { miId: string; appId: string | undefined; ahora: Date; ttlMs: number },
 ): { candidatas: TransaccionDeCheckout[]; vencidas: TransaccionDeCheckout[] } {
   const abiertas = transacciones.filter((t) => t.id !== miId && !esAjena(t, appId) && !tieneResultadoFinal(t, appId))
-  const vigente = (t: TransaccionDeCheckout) => ahora.getTime() - Date.parse(t.createdAt) < ttlMs
+  const vigente = (t: TransaccionDeCheckout) => ahora.getTime() - Date.parse(inicioDeCobro(t)) < ttlMs
   return {
     candidatas: abiertas
       .filter(vigente)
-      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+      .sort((a, b) => Date.parse(inicioDeCobro(b)) - Date.parse(inicioDeCobro(a)))
       .slice(0, MAX_CANDIDATAS),
     vencidas: abiertas.filter((t) => !vigente(t)),
   }
@@ -121,7 +134,7 @@ export function decidir(
     ({ candidata, consulta }) =>
       consulta.tipo === 'wompi' &&
       consulta.estados.length === 0 &&
-      ahora.getTime() - Date.parse(candidata.createdAt) < VENTANA_CARRERA_MS &&
+      ahora.getTime() - Date.parse(inicioDeCobro(candidata)) < VENTANA_CARRERA_MS &&
       esAnterior(candidata, mia),
   )
   return carreraPerdida ? 'en_curso' : 'proceder'

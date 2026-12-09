@@ -422,6 +422,7 @@ export const QUERY_TRANSACCIONES_DE_CHECKOUT = gql`
         events {
           type
           pspReference
+          createdAt
           createdBy { __typename ... on App { id } }
         }
       }
@@ -437,7 +438,7 @@ export interface TransaccionDeCheckout {
   pspReference: string
   createdAt: string
   createdBy: AutorSaleor
-  events: Array<{ type: string | null; pspReference: string; createdBy: AutorSaleor }>
+  events: Array<{ type: string | null; pspReference: string; createdAt: string; createdBy: AutorSaleor }>
 }
 
 export interface TransaccionesDeCheckout {

@@ -8,6 +8,7 @@ import {
   MENSAJE_SIN_COMPROBAR,
   comprobarSegundoCobro,
   decidir,
+  inicioDeCobro,
   seleccionarCandidatas,
   ttlBloqueoMs,
 } from './guardia-segundo-cobro.js'
@@ -33,7 +34,13 @@ const txn = (id: string, edadMs: number, extra: Partial<TransaccionDeCheckout> =
   events: [],
   ...extra,
 })
-const evento = (type: string, pspReference = '', createdBy: TransaccionDeCheckout['createdBy'] = NUESTRA_APP) => ({ type, pspReference, createdBy })
+/** `createdAt` por defecto: hace 1 minuto, dentro de todas las ventanas que usan estos tests. */
+const evento = (
+  type: string,
+  pspReference = '',
+  createdBy: TransaccionDeCheckout['createdBy'] = NUESTRA_APP,
+  createdAt = hace(MIN),
+) => ({ type, pspReference, createdAt, createdBy })
 /** Lo que deja en Saleor un rechazo respondido por esta App: sin pspReference en ningún sitio. */
 const rechazada = (id: string, edadMs: number) => txn(id, edadMs, { pspReference: '', events: [evento('CHARGE_FAILURE')] })
 /** «Failed to delivery request.»: el fallo lo crea Saleor, sin autor. */
@@ -143,6 +150,48 @@ describe('seleccionarCandidatas', () => {
 
     expect(ids(seleccionar(entrada))).toEqual(['t1', 't2', 't3', 't4', 't5'])
     expect(entrada).toEqual(copia)
+  })
+})
+
+describe('edad medida desde el evento más antiguo con pspReference (B-2802)', () => {
+  const ctx = { miId: MIA, appId: APP, ahora: AHORA, ttlMs: TTL }
+
+  it('creada hace más de 30 min con un evento con pspReference reciente: vigente', () => {
+    const t = txn('reusada', 2 * TTL, { events: [evento('CHARGE_ACTION_REQUIRED', 'w1', NUESTRA_APP, hace(5 * MIN))] })
+    expect(seleccionarCandidatas([t], ctx).candidatas.map((x) => x.id)).toEqual(['reusada'])
+  })
+
+  it('antigua con un único evento viejo con pspReference: no vigente', () => {
+    const t = txn('vieja', 2 * TTL, { events: [evento('CHARGE_ACTION_REQUIRED', 'w1', NUESTRA_APP, hace(TTL + MIN))] })
+    const r = seleccionarCandidatas([t], ctx)
+    expect(r.candidatas).toEqual([])
+    expect(r.vencidas.map((x) => x.id)).toEqual(['vieja'])
+  })
+
+  it('sin eventos con pspReference usa createdAt', () => {
+    const vieja = txn('vieja', TTL + MIN, { events: [evento('CHARGE_ACTION_REQUIRED', '', NUESTRA_APP, hace(MIN))] })
+    const nueva = txn('nueva', MIN, { events: [evento('CHARGE_ACTION_REQUIRED', '', NUESTRA_APP, hace(2 * TTL))] })
+    const r = seleccionarCandidatas([vieja, nueva], ctx)
+    expect(r.candidatas.map((x) => x.id)).toEqual(['nueva'])
+    expect(r.vencidas.map((x) => x.id)).toEqual(['vieja'])
+  })
+
+  it('varios eventos: toma el más antiguo con pspReference e ignora los que no tienen', () => {
+    const t = txn('varios', 3 * TTL, {
+      events: [
+        evento('CHARGE_REQUEST', '', NUESTRA_APP, hace(3 * TTL)),
+        evento('CHARGE_ACTION_REQUIRED', 'w1', NUESTRA_APP, hace(TTL + 5 * MIN)),
+        evento('CHARGE_ACTION_REQUIRED', 'w1', NUESTRA_APP, hace(MIN)),
+      ],
+    })
+    expect(inicioDeCobro(t)).toBe(hace(TTL + 5 * MIN))
+    expect(seleccionarCandidatas([t], ctx).vencidas.map((x) => x.id)).toEqual(['varios'])
+  })
+
+  it('la ventana de carrera también usa esa edad', () => {
+    const vieja = txn('r', 2 * TTL, { events: [evento('CHARGE_ACTION_REQUIRED', 'w1', NUESTRA_APP, hace(5_000))] })
+    const consultadas = [{ candidata: vieja, consulta: { tipo: 'wompi' as const, estados: [] } }]
+    expect(decidir(consultadas, { id: 'z', createdAt: hace(1_000) }, AHORA)).toBe('en_curso')
   })
 })
 

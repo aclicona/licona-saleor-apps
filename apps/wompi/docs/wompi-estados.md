@@ -120,9 +120,12 @@ guardia haya dejado de bloquearla.
   ambos acorta o alarga las ventanas.
 - Cambiar `WOMPI_REFERENCIA_CODIFICADA` con pagos en vuelo: las candidatas sin `pspReference` se buscan con
   la codificación actual y las creadas con la anterior no se encuentran.
-- Reintento con la misma clave de idempotencia: la edad (TTL y ventana de carrera) cuenta desde la creación de
-  la transacción en Saleor, no desde el reintento. Un cobro creado al reintentar una transacción más vieja que el
-  TTL no se consulta, y mientras el reintento está en vuelo la transacción solo muestra el rechazo anterior.
+- Reintento con la misma clave de idempotencia: la edad (TTL y ventana de carrera) cuenta desde el evento más
+  antiguo con `pspReference` (el primer rastro del cobro en Wompi) o, si no hay ninguno, desde la creación de la
+  transacción en Saleor (B-2802). NO se usa el último evento: el sondeo lo refrescaría y el TTL nunca vencería.
+  Límite NO verificado: se supone que Saleor reutiliza el evento de petición con la misma clave, así que un
+  reintento en vuelo no añade un evento con `pspReference` nuevo y mientras dura la transacción solo muestra el
+  rechazo anterior; ese caso no se corrige aquí.
 - Más de 5 transacciones abiertas: solo se consultan las 5 más recientes.
 
 ## Contrato transversal: «estado desconocido ≠ rechazo» (B-1061)
