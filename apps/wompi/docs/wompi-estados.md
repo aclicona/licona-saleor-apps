@@ -327,7 +327,7 @@ global) y **bloquea solo con evidencia positiva** (`lib/medio-reembolsable.ts`):
 | `CARD` sin `card_type` o con otro valor; sin `payment_method_type` textual; otro `id` | `POST /v1/refunds` |
 | La consulta falla (timeout, 5xx, 404, forma rara) | `warn` y `POST /v1/refunds` |
 
-`disbursement` nulo no bloquea ni reintenta en diferido: solo se loguea `desembolsada`. El log de la consulta lleva
+`disbursement` nulo no bloquea ni reintenta en diferido: se loguea `desembolsada` y decide el texto de un 422 (ver «Mensajes al operador»). El log de la consulta lleva
 únicamente `medio`, `tipoTarjeta` y `desembolsada` (B-1374). Si la consulta consume todo el plazo, se responde por
 el camino no final de B-1071. El campo `card_type` no está verificado contra una respuesta real de crédito.
 
@@ -337,11 +337,19 @@ el camino no final de B-1071. El campo `card_type` no está verificado contra un
   saneado a `[A-Z0-9_]`, máximo 30): «Wompi no reembolsa por API los pagos con {medio}: solo los de tarjeta de
   crédito. No se pidió nada a Wompi ni se movió dinero. Devuelve el dinero al comprador por transferencia y
   regístralo en el pedido como devolución manual.»
-- 422 con `messages.transaction_id` y crédito confirmado: «Wompi rechazó el reembolso: el pago todavía no admite
-  reembolso. Lo habitual es que aún no esté liquidado (puede tardar hasta 3 días hábiles desde la compra). Reintenta
-  más adelante. Esta solicitud no movió dinero. Texto de Wompi: {motivo}»
-- El mismo 422 sin crédito confirmado añade, antes de «Esta solicitud no movió dinero»: «Si se pagó con tarjeta
-  débito, Wompi no lo reembolsa: confírmalo en el panel de Wompi antes de devolver a mano.»
+- 422 con `messages.transaction_id` («la transacción no está aprobada»). El texto nombra el medio de la consulta
+  previa (`tarjeta de crédito Mastercard`; la marca solo si la respuesta traía `extra.brand`; si el medio es
+  desconocido se omite) y depende de `disbursement`:
+  - crédito **no liquidado** (`disbursement` nulo): «Wompi rechazó el reembolso de este pago con {medio}: aún no está
+    liquidado por Wompi (puede tardar hasta 3 días hábiles desde la compra). Reintenta más adelante. Esta solicitud no
+    movió dinero. Texto de Wompi: {motivo}»
+  - **liquidado** (prueba real del 2026-12-09: crédito, desembolsado, 15 días después y aun así 422): «Wompi no
+    aceptó el reembolso de este pago con {medio}, aunque ya está liquidado. Gestiónalo con el soporte de Wompi o
+    devuelve el dinero por fuera y regístralo en el pedido. Esta solicitud no movió dinero. Texto de Wompi: {motivo}»
+    (nunca «reintenta» ni «3 días hábiles»).
+  - Si el medio no es crédito confirmado (tarjeta sin `card_type`, consulta fallida) se añade, antes de «Esta
+    solicitud no movió dinero»: «Si se pagó con tarjeta débito, Wompi no lo reembolsa: confírmalo en el panel de
+    Wompi antes de devolver a mano.»
 - 422 con `messages.amount_in_cents`: «Wompi rechazó el reembolso por el importe: supera lo que queda por reembolsar
   o ya hay un reembolso en curso para este pago. Esta solicitud no movió dinero. Antes de devolver a mano, revisa en
   el panel de Wompi si este pago ya tiene un reembolso. Texto de Wompi: {motivo}»

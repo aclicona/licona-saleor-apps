@@ -94,7 +94,7 @@ export async function transactionRefundHandler(req: FastifyRequest, reply: Fasti
   // reembolso YA existe y ese id es el pspReference de la respuesta no final.
   let refundId: string | undefined
   // Solo con evidencia de la consulta previa: decide cómo se traduce un 422 (B-2686).
-  let creditoConfirmado = false
+  let medioConsultado: MedioConsultado = { veredicto: 'desconocido', desembolsada: false }
   // Una sola señal (`plazo.signal`) para todas las llamadas a Wompi (la consulta previa usa una derivada con
   // tope propio): cada una usa, de hecho, el tiempo restante. El temporizador nace al leerla por primera vez (los return tempranos de arriba no dejan
   // nada vivo) y el `finally` de abajo lo limpia en todos los caminos posteriores.
@@ -116,7 +116,7 @@ export async function transactionRefundHandler(req: FastifyRequest, reply: Fasti
         message: mensajeMedioNoReembolsable(consulta),
       })
     }
-    creditoConfirmado = consulta.veredicto === 'credito'
+    medioConsultado = consulta
     // B-2856: el id de Saleor de la transacción va como etiqueta `references` (V2 de reembolsos de Wompi).
     let refund = await cliente.refundTransaction(
       transaction.pspReference,
@@ -173,7 +173,7 @@ export async function transactionRefundHandler(req: FastifyRequest, reply: Fasti
         result: 'REFUND_FAILURE',
         amount: action.amount,
         pspReference: referenciaReembolsoFallido(transaction.pspReference),
-        message: mensajeDeRechazoReembolso(error, creditoConfirmado),
+        message: mensajeDeRechazoReembolso(error, medioConsultado),
       })
     }
     // B-1071: REFUND_FAILURE es final en Saleor. Un timeout, un fallo de red, un

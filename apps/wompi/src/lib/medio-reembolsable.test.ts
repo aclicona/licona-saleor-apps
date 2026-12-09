@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { clasificarMedio, mensajeMedioNoReembolsable } from './medio-reembolsable.js'
+import { clasificarMedio, descripcionMedio, mensajeMedioNoReembolsable } from './medio-reembolsable.js'
 
 const txn = (payment_method_type: unknown, card_type?: unknown) => ({
   id: 'p1',
@@ -52,5 +52,27 @@ describe('mensajeMedioNoReembolsable (B-2686)', () => {
     ['DAVIPLATA', 'DAVIPLATA'],
   ])('%s -> «%s»', (medio, nombre) => {
     expect(mensajeMedioNoReembolsable({ medio })).toContain(`los pagos con ${nombre}: solo`)
+  })
+})
+
+describe('descripcionMedio y marca (B-2686)', () => {
+  const tarjeta = (extra: Record<string, unknown>, medio = 'CARD') => ({
+    id: 'p1',
+    payment_method_type: medio,
+    payment_method: { extra },
+  })
+  it.each([
+    [tarjeta({ card_type: 'CREDIT', brand: 'MASTERCARD' }), 'tarjeta de crédito Mastercard'],
+    [tarjeta({ card_type: 'CREDIT', brand: 'AMERICAN_EXPRESS' }), 'tarjeta de crédito American Express'],
+    [tarjeta({ card_type: 'CREDIT' }), 'tarjeta de crédito'],
+    [tarjeta({ brand: 'VISA' }), 'tarjeta Visa'],
+    [tarjeta({}), 'tarjeta'],
+    [tarjeta({ card_type: 'CREDIT', brand: 42 }), 'tarjeta de crédito'],
+  ])('%j -> %s', (transaccion, esperado) => {
+    expect(descripcionMedio(clasificarMedio(transaccion, 'p1'))).toBe(esperado)
+  })
+  it('medio desconocido o ajeno a la tarjeta: sin descripción (no se inventa)', () => {
+    expect(descripcionMedio({ veredicto: 'desconocido' })).toBeUndefined()
+    expect(descripcionMedio(clasificarMedio(tarjeta({}, 'PSE'), 'p1'))).toBeUndefined()
   })
 })

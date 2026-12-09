@@ -13,7 +13,9 @@ export interface MedioConsultado {
   medio?: string
   /** `payment_method.extra.card_type` saneado, si venía. */
   tipoTarjeta?: string
-  /** Solo informativo (log): `disbursement` null no bloquea el reembolso. */
+  /** `payment_method.extra.brand` saneado, si venía (solo para el mensaje al operador). */
+  marca?: string
+  /** `disbursement` no nulo = Wompi ya liquidó el pago. No bloquea el reembolso; sí cambia el mensaje de un rechazo. */
   desembolsada: boolean
 }
 
@@ -44,7 +46,8 @@ export function clasificarMedio(transaccion: unknown, idEsperado: string): Medio
 
   const medio = sanear(txn.payment_method_type)
   const tipoTarjeta = sanear(comoObjeto(comoObjeto(txn.payment_method)?.extra)?.card_type)
-  const base = { medio, tipoTarjeta, desembolsada: txn.disbursement != null }
+  const marca = sanear(comoObjeto(comoObjeto(txn.payment_method)?.extra)?.brand)
+  const base = { medio, tipoTarjeta, marca, desembolsada: txn.disbursement != null }
 
   if (medio === undefined) return { ...base, veredicto: 'desconocido' }
   if (medio !== 'CARD' || tipoTarjeta === 'DEBIT') return { ...base, veredicto: 'no_reembolsable' }
@@ -56,4 +59,22 @@ export function mensajeMedioNoReembolsable({ medio = '' }: Pick<MedioConsultado,
   // `CARD` solo llega aquí cuando es débito.
   const nombre = medio === 'CARD' ? TARJETA_DEBITO : (NOMBRES.get(medio) ?? medio)
   return `Wompi no reembolsa por API los pagos con ${nombre}: solo los de tarjeta de crédito. No se pidió nada a Wompi ni se movió dinero. Devuelve el dinero al comprador por transferencia y regístralo en el pedido como devolución manual.`
+}
+
+/** `MASTERCARD` -> `Mastercard`, `AMERICAN_EXPRESS` -> `American Express`. */
+const marcaLegible = (marca: string) =>
+  marca
+    .split('_')
+    .filter(Boolean)
+    .map((p) => p[0] + p.slice(1).toLowerCase())
+    .join(' ')
+
+/**
+ * Medio del pago para el mensaje de un rechazo de reembolso: «tarjeta de crédito Mastercard», «tarjeta Visa»,
+ * «tarjeta». `undefined` si el medio es desconocido: no se inventa. La marca solo se añade si la respuesta la traía.
+ */
+export function descripcionMedio({ veredicto, medio, marca }: Pick<MedioConsultado, 'veredicto' | 'medio' | 'marca'>): string | undefined {
+  if (veredicto !== 'credito' && medio !== 'CARD') return undefined
+  const base = veredicto === 'credito' ? 'tarjeta de crédito' : 'tarjeta'
+  return marca ? `${base} ${marcaLegible(marca)}` : base
 }
