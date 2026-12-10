@@ -251,6 +251,9 @@ en el storefront), sin llamar a Mercado Pago, sin TTL ni condición de indicio d
 `pspReference` es final y liberaría el cobro vivo de la otra pasarela. Fail-open: sin `recipient.id`, autor nulo o
 usuario, transacción ausente o sin lista de transacciones.
 
+La conciliación de cobros sigue el mismo criterio: un `CHARGE_FAILURE` sin `pspReference` cuyo autor no sea esta App no
+da la transacción por cerrada.
+
 **Transacción viva de otra App (B-3060).** Antes de consultar nada, una transacción del checkout creada por otra App
 (p. ej. Wompi) rechaza el inicio con «Ya hay un pago en curso para este carrito» si cumple **todo**: no es la actual;
 `createdBy` es una App distinta de esta (las de usuarios/staff se ignoran; sin `recipient.id` o sin autor, vale el

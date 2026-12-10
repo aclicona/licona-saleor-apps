@@ -30,6 +30,7 @@ const ev = (type: string, extra: Partial<EventoConFecha> = {}): EventoConFecha =
   createdAt: hace(VENCIDA),
   amount: 120000,
   currency: 'COP',
+  createdBy: { __typename: 'App', id: APP_ID },
   ...extra,
 })
 const abierta = (extra: Partial<TransaccionConciliable> = {}): TransaccionConciliable => ({
@@ -172,6 +173,31 @@ describe('cobros: transacciones abiertas (CHARGE_ACTION_REQUIRED sin resultado f
     const m = montar({ abiertas: [abierta()], pagos: () => Promise.reject(new MercadoPagoBusquedaIncompleta('texto cualquiera')) })
     const r = await m.correr()
     expect(r.cobros).toMatchObject({ revisionHumana: 1, sinComprobar: 0 })
+  })
+
+  it.each([
+    ['de la App de wompi', { __typename: 'App', id: 'QXBwOjI=' }],
+    ['sin autor (lo crea Saleor)', null],
+  ])('B-3068: un CHARGE_FAILURE sin psp %s no la saca de la conciliación', async (_t, createdBy) => {
+    const m = montar({
+      abiertas: [abierta({ events: [ev('CHARGE_REQUEST', { pspReference: null }), ev('CHARGE_ACTION_REQUIRED'), ev('CHARGE_FAILURE', { pspReference: null, createdBy })] })],
+      pagos: () => [pago(555, 'approved')],
+    })
+    const r = await m.correr()
+    expect(m.saleor.reportarEvento).toHaveBeenCalledWith(expect.objectContaining({ type: 'CHARGE_SUCCESS', pspReference: '555' }))
+    expect(r.cobros).toMatchObject({ candidatas: 1, recuperadas: 1 })
+  })
+
+  it.each([
+    ['sin psp pero de esta App', ev('CHARGE_FAILURE', { pspReference: null })],
+    ['de otra App pero con psp', ev('CHARGE_FAILURE', { createdBy: { __typename: 'App', id: 'QXBwOjI=' } })],
+  ])('B-3068: un CHARGE_FAILURE %s sigue siendo resultado final', async (_t, fallo) => {
+    const m = montar({
+      abiertas: [abierta({ events: [ev('CHARGE_REQUEST', { pspReference: null }), ev('CHARGE_ACTION_REQUIRED'), fallo] })],
+      pagos: () => [pago(555, 'approved')],
+    })
+    await m.correr()
+    expect(m.saleor.reportarEvento).not.toHaveBeenCalled()
   })
 
   it.each([

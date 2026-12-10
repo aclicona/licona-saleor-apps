@@ -253,7 +253,8 @@ function esCobroAbierto(t: TransaccionConciliable, appId: string): boolean {
     deLaApp(t, appId) &&
     t.chargedAmount === 0 &&
     t.events.some((e) => e.type === 'CHARGE_ACTION_REQUIRED') &&
-    t.events.every((e) => e.type !== 'CHARGE_SUCCESS' && e.type !== 'CHARGE_FAILURE')
+    // B-3068: un CHARGE_FAILURE sin psp de otro autor (p. ej. la guardia de wompi) no cierra este cobro.
+    t.events.every((e) => e.type !== 'CHARGE_SUCCESS' && !(e.type === 'CHARGE_FAILURE' && (e.pspReference || e.createdBy?.id === appId)))
   )
 }
 

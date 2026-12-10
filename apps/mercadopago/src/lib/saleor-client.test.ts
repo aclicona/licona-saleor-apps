@@ -20,7 +20,7 @@ const nodo = (id: string, extra: Record<string, unknown> = {}) => ({
   createdBy: { __typename: 'App', id: APP_ID },
   chargedAmount: { amount: 0 },
   refundPendingAmount: { amount: 0 },
-  events: [{ type: 'CHARGE_ACTION_REQUIRED', pspReference: 'pref-1', createdAt: '2026-12-03T10:00:00+00:00', amount: { amount: '120000.000', currency: 'COP' } }],
+  events: [{ type: 'CHARGE_ACTION_REQUIRED', pspReference: 'pref-1', createdAt: '2026-12-03T10:00:00+00:00', amount: { amount: '120000.000', currency: 'COP' }, createdBy: { __typename: 'App', id: APP_ID } }],
   ...extra,
 })
 const pagina = (nodos: unknown[], hasNextPage = false, endCursor: string | null = null) =>
@@ -39,7 +39,7 @@ describe('listarTransaccionesAbiertas (CHARGE_ACTION_REQUIRED)', () => {
         createdBy: { __typename: 'App', id: APP_ID },
         chargedAmount: 0,
         refundPendingAmount: 0,
-        events: [{ type: 'CHARGE_ACTION_REQUIRED', pspReference: 'pref-1', createdAt: '2026-12-03T10:00:00+00:00', amount: 120000, currency: 'COP' }],
+        events: [{ type: 'CHARGE_ACTION_REQUIRED', pspReference: 'pref-1', createdAt: '2026-12-03T10:00:00+00:00', amount: 120000, currency: 'COP', createdBy: { __typename: 'App', id: APP_ID } }],
       },
     ])
     const { query, variables } = peticion(fetchFn)

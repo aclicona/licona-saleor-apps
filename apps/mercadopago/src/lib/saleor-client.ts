@@ -132,6 +132,7 @@ export type AutorSaleor = { __typename: string; id?: string } | null
 
 export interface EventoConFecha extends EventoSaleor {
   createdAt: string
+  createdBy: AutorSaleor
 }
 
 /** Transacción candidata de la conciliación, con lo que necesita para decidir sin otra consulta. */
@@ -183,7 +184,7 @@ export const QUERY_TRANSACCIONES_ABIERTAS = `query TransaccionesAbiertasMercadoP
           createdBy { __typename ... on App { id } }
           chargedAmount { amount }
           refundPendingAmount { amount }
-          events { type pspReference createdAt amount { amount currency } }
+          events { type pspReference createdAt amount { amount currency } createdBy { __typename ... on App { id } } }
         }
       }
     }
@@ -206,7 +207,7 @@ export const QUERY_TRANSACCIONES_CON_REEMBOLSO = `query TransaccionesConReembols
           createdBy { __typename ... on App { id } }
           chargedAmount { amount }
           refundPendingAmount { amount }
-          events { type pspReference createdAt amount { amount currency } }
+          events { type pspReference createdAt amount { amount currency } createdBy { __typename ... on App { id } } }
         }
       }
     }
@@ -240,29 +241,32 @@ function esAutenticacion(errores: RespuestaGraphQL['errors']): boolean {
 
 const texto = (v: unknown): string | null => (typeof v === 'string' ? v : null)
 
+function aAutor(autor: unknown): AutorSaleor {
+  if (typeof autor !== 'object' || autor === null) return null
+  const id = texto(prop(autor, 'id'))
+  return { __typename: texto(prop(autor, '__typename')) ?? '', ...(id ? { id } : {}) }
+}
+
 function aEvento(e: unknown): EventoConFecha {
   const monto = prop(e, 'amount')
   return {
     type: texto(prop(e, 'type')) ?? '',
     pspReference: texto(prop(e, 'pspReference')),
     createdAt: texto(prop(e, 'createdAt')) ?? '',
+    createdBy: aAutor(prop(e, 'createdBy')),
     amount: Number(prop(monto, 'amount')),
     currency: texto(prop(monto, 'currency')),
   }
 }
 
 function aTransaccion(node: unknown): TransaccionConciliable {
-  const autor = prop(node, 'createdBy')
   const eventos = prop(node, 'events')
   if (!Array.isArray(eventos)) throw new SaleorNoAtendio('Saleor devolvió una transacción sin eventos', false)
   return {
     id: texto(prop(node, 'id')) ?? '',
     pspReference: texto(prop(node, 'pspReference')) ?? '',
     createdAt: texto(prop(node, 'createdAt')) ?? '',
-    createdBy:
-      typeof autor === 'object' && autor !== null
-        ? { __typename: texto(prop(autor, '__typename')) ?? '', ...(texto(prop(autor, 'id')) ? { id: texto(prop(autor, 'id'))! } : {}) }
-        : null,
+    createdBy: aAutor(prop(node, 'createdBy')),
     chargedAmount: Number(prop(prop(node, 'chargedAmount'), 'amount')),
     refundPendingAmount: Number(prop(prop(node, 'refundPendingAmount'), 'amount')),
     events: eventos.map(aEvento),
