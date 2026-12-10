@@ -268,6 +268,13 @@ describe('transacción viva de otra App del mismo checkout (B-3060)', () => {
     await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: true, message: MENSAJE_PAGO_EN_CURSO })
   })
 
+  it('un CHARGE_FAILURE sin psp posterior al indicio no es resultado final: sigue bloqueando', async () => {
+    const buscar = buscarAprobado()
+    const { p } = parametros([ajena({ eventos: [...pendiente, { type: 'CHARGE_FAILURE', createdBy: otraApp }] })], buscar)
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: true, message: MENSAJE_PAGO_EN_CURSO })
+    expect(buscar).not.toHaveBeenCalled()
+  })
+
   it('de hace 31 min procede, aunque tenga psp', async () => {
     await procede(ajena({ min: 31 }))
   })

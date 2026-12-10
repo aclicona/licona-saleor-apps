@@ -258,6 +258,10 @@ tiene aún indicio en Saleor. **Antes de encender Mercado Pago** hay que probar 
 (iniciar en Wompi e intentar con Mercado Pago, y al revés). En particular, la guardia de Wompi deja de bloquear por
 un pago en efectivo `pending` de Mercado Pago pasado su TTL (30 min por defecto), aunque ese pago siga vivo.
 
+**Un rechazo de tarjeta en Mercado Pago bloquea el paso a Wompi** hasta 30 min desde el `createdAt` de la transacción
+(el TTL por defecto de Wompi): el rechazo llega como `CHARGE_ACTION_REQUIRED` («puede reintentar»), no como fallo
+final. Este caso entra en la prueba real previa a encender Mercado Pago.
+
 **Riesgo conocido:** pasados esos 30 s, una candidata con la preferencia aún vigente y **sin pagos** no bloquea, así
 que el comprador puede tener dos preferencias pagables a la vez (dos pestañas). Si paga ambas hay doble cobro;
 `transaction-process` lo detecta dentro de una misma transacción (varios `approved` → revisión humana en el log),

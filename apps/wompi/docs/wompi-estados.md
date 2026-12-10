@@ -128,7 +128,9 @@ guardia haya dejado de bloquearla.
   reutilizada por un reintento cuyo `createdAt` es viejo): ya no bloquea y puede haber doble cobro.
 - Dos inicios casi simultáneos en pasarelas distintas: ninguno tiene aún indicio de cobro en Saleor y ambos proceden.
 - **Antes de encender Mercado Pago** hay que probar en real el cruce en ambos sentidos (iniciar en una pasarela e
-  intentar en la otra, y al revés).
+  intentar en la otra, y al revés), incluido el rechazo de tarjeta (siguiente punto).
+- **Un rechazo de tarjeta en Mercado Pago bloquea el paso a Wompi** hasta 30 min (el TTL) desde el `createdAt` de esa
+  transacción: Mercado Pago lo reporta como `CHARGE_ACTION_REQUIRED`, no como fallo final.
 - `transactionInitialize` con `amount` explícito sobre un checkout ya cobrado: Saleor usa ese importe y las
   transacciones cobradas no son candidatas. El storefront no envía `amount`.
 - La edad (TTL y ventana de carrera) compara el reloj de la App con el `createdAt` de Saleor; un desfase entre
