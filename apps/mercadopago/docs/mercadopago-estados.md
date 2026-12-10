@@ -248,18 +248,20 @@ bloquea con «pago en curso» (el comprador puede estar pagándola ahora). Sin d
 `createdBy` es una App distinta de esta (las de usuarios/staff se ignoran; sin `recipient.id` o sin autor, vale el
 criterio de las propias); tiene indicio de cobro (`pspReference` real en la transacción o en un evento, o un
 `CHARGE_ACTION_REQUIRED`); Saleor no le conoce resultado final (`CHARGE_SUCCESS`, o `CHARGE_FAILURE` con
-`pspReference`, también el sintético `sin-cobro:…`); y su `createdAt` es de hace menos de 30 min (no cuenta el último
-evento). No se llama a ninguna pasarela; queda un `warn` con el id. Consecuencia: quien abandona el pago en la otra
-pasarela sin que esta reporte un fallo con `pspReference` espera hasta 30 min para pagar con Mercado Pago.
+`pspReference`, también el sintético `sin-cobro:…`); y su `createdAt` es de hace menos de **5 minutos** (`TTL_AJENA_MS`,
+fijo, B-3061; no cuenta el último evento). No se llama a ninguna pasarela; queda un `warn` con el id. Consecuencia: quien
+abandona el pago en la otra pasarela sin que esta reporte un fallo con `pspReference` espera como mucho 5 min para pagar
+con Mercado Pago. A cambio, **el riesgo de doble cobro entre pasarelas empieza en el minuto 5** (una preferencia de
+Mercado Pago sigue pagable 30 min). Entre los 5 y los 30 min se deja pasar y queda un `warn` con el id.
 
-**Hueco residual:** un cobro pendiente de otra App con más de 30 min (o cuya transacción, reutilizada por un reintento,
+**Hueco residual:** un cobro pendiente de otra App con 5 min o más (o cuya transacción, reutilizada por un reintento,
 tiene un `createdAt` viejo) ya no bloquea; dos inicios casi simultáneos en pasarelas distintas tampoco, porque ninguno
 tiene aún indicio en Saleor. **Antes de encender Mercado Pago** hay que probar en real el cruce en ambos sentidos
 (iniciar en Wompi e intentar con Mercado Pago, y al revés). En particular, la guardia de Wompi deja de bloquear por
-un pago en efectivo `pending` de Mercado Pago pasado su TTL (30 min por defecto), aunque ese pago siga vivo.
+un pago de Mercado Pago (efectivo `pending`, o una preferencia aún pagable) a los 5 min, aunque siga vivo.
 
-**Un rechazo de tarjeta en Mercado Pago bloquea el paso a Wompi** hasta 30 min desde el `createdAt` de la transacción
-(el TTL por defecto de Wompi): el rechazo llega como `CHARGE_ACTION_REQUIRED` («puede reintentar»), no como fallo
+**Un rechazo de tarjeta en Mercado Pago bloquea el paso a Wompi** hasta 5 min (no 30) desde el `createdAt` de la
+transacción (el tope de Wompi para otra App): el rechazo llega como `CHARGE_ACTION_REQUIRED` («puede reintentar»), no como fallo
 final. Este caso entra en la prueba real previa a encender Mercado Pago.
 
 **Riesgo conocido:** pasados esos 30 s, una candidata con la preferencia aún vigente y **sin pagos** no bloquea, así

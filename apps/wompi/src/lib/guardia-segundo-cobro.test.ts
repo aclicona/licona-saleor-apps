@@ -6,6 +6,7 @@ import { obtenerTransaccionesDelCheckout, type TransaccionDeCheckout } from './s
 import {
   MENSAJE_PAGO_EN_CURSO,
   MENSAJE_SIN_COMPROBAR,
+  TTL_AJENA_MS,
   ajenaViva,
   comprobarSegundoCobro,
   decidir,
@@ -457,8 +458,8 @@ describe('transacción viva de otra App del mismo checkout (B-3060)', () => {
     expect(findTransactionsByReference).not.toHaveBeenCalled()
   }
 
-  it('de hace 5 min bloquea con «pago en curso» sin llamar a la pasarela, y lo avisa con su id', async () => {
-    conSaleor(ajena(5 * MIN))
+  it('de hace 2 min bloquea con «pago en curso» sin llamar a la pasarela, y lo avisa con su id', async () => {
+    conSaleor(ajena(2 * MIN))
     expect(await comprobar()).toEqual({ bloquear: true, message: MENSAJE_PAGO_EN_CURSO })
     sinConsultas()
     expect(log.warn).toHaveBeenCalledWith(
@@ -468,15 +469,15 @@ describe('transacción viva de otra App del mismo checkout (B-3060)', () => {
   })
 
   it('solo con CHARGE_ACTION_REQUIRED sin psp (estado desconocido) también bloquea', async () => {
-    conSaleor(ajena(5 * MIN, { pspReference: '', events: [evento('CHARGE_ACTION_REQUIRED', '', OTRA_APP)] }))
+    conSaleor(ajena(2 * MIN, { pspReference: '', events: [evento('CHARGE_ACTION_REQUIRED', '', OTRA_APP)] }))
     expect(await comprobar()).toEqual({ bloquear: true, message: MENSAJE_PAGO_EN_CURSO })
   })
 
   it('un CHARGE_FAILURE sin psp posterior al indicio no es resultado final: sigue bloqueando', async () => {
     conSaleor(
-      ajena(5 * MIN, {
+      ajena(2 * MIN, {
         events: [
-          evento('CHARGE_ACTION_REQUIRED', 'psp-ajena', OTRA_APP, hace(4 * MIN)),
+          evento('CHARGE_ACTION_REQUIRED', 'psp-ajena', OTRA_APP, hace(90_000)),
           evento('CHARGE_FAILURE', '', OTRA_APP, hace(MIN)),
         ],
       }),
@@ -485,24 +486,49 @@ describe('transacción viva de otra App del mismo checkout (B-3060)', () => {
     sinConsultas()
   })
 
-  it('de hace 31 min procede', async () => {
-    conSaleor(ajena(31 * MIN))
-    expect(await comprobar()).toEqual({ bloquear: false })
+  it('el tope de las ajenas es fijo: 5 minutos', () => {
+    expect(TTL_AJENA_MS).toBe(5 * MIN)
+  })
+
+  it('a los 4:59 bloquea', async () => {
+    conSaleor(ajena(5 * MIN - 1_000))
+    expect(await comprobar()).toEqual({ bloquear: true, message: MENSAJE_PAGO_EN_CURSO })
     sinConsultas()
   })
 
+  it.each([5, 6, 29])('a los %i min procede sin consultas y lo avisa con su id', async (min) => {
+    conSaleor(ajena(min * MIN))
+    expect(await comprobar()).toEqual({ bloquear: false })
+    sinConsultas()
+    expect(log.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ ajenasDejadasPasar: ['ajena'], restanteMs: 12_000 }),
+      expect.any(String),
+    )
+  })
+
+  it.each([
+    ['de más de 30 min', ajena(31 * MIN)],
+    ['con resultado final', ajena(6 * MIN, { events: [evento('CHARGE_SUCCESS', 'psp-ajena', OTRA_APP)] })],
+    ['sin indicio de cobro', ajena(6 * MIN, { pspReference: '', events: [] })],
+  ])('una ajena %s procede sin avisar', async (_t, t) => {
+    conSaleor(t)
+    expect(await comprobar()).toEqual({ bloquear: false })
+    expect(log.warn).not.toHaveBeenCalled()
+  })
+
   it('el TTL cuenta desde createdAt, no desde el último evento', async () => {
-    conSaleor(ajena(31 * MIN, { events: [evento('CHARGE_ACTION_REQUIRED', 'psp-ajena', OTRA_APP, hace(MIN))] }))
+    conSaleor(ajena(6 * MIN, { events: [evento('CHARGE_ACTION_REQUIRED', 'psp-ajena', OTRA_APP, hace(MIN))] }))
     expect(await comprobar()).toEqual({ bloquear: false })
   })
 
-  it('el TTL sale de WOMPI_BLOQUEO_PENDIENTE_MIN', async () => {
-    vi.stubEnv('WOMPI_BLOQUEO_PENDIENTE_MIN', '5')
+  it('WOMPI_BLOQUEO_PENDIENTE_MIN no alarga el tope de las ajenas, pero sí el de las propias', async () => {
+    vi.stubEnv('WOMPI_BLOQUEO_PENDIENTE_MIN', '60')
     conSaleor(ajena(6 * MIN))
     expect(await comprobar()).toEqual({ bloquear: false })
-    vi.stubEnv('WOMPI_BLOQUEO_PENDIENTE_MIN', '60')
-    conSaleor(ajena(45 * MIN))
+    sinConsultas()
+    conSaleor(txn('propia', 45 * MIN))
     expect(await comprobar()).toEqual({ bloquear: true, message: MENSAJE_PAGO_EN_CURSO })
+    expect(getTransaction).toHaveBeenCalledWith('psp-propia', expect.any(AbortSignal))
   })
 
   it.each([
@@ -510,7 +536,7 @@ describe('transacción viva de otra App del mismo checkout (B-3060)', () => {
     ['CHARGE_FAILURE', 'psp-ajena'],
     ['CHARGE_FAILURE', 'sin-cobro:6f1c2a4e-0000-4000-8000-000000000001'],
   ])('con %s (%s) ya tiene resultado final: procede', async (type, psp) => {
-    conSaleor(ajena(5 * MIN, { events: [evento('CHARGE_ACTION_REQUIRED', '', OTRA_APP), evento(type, psp, OTRA_APP)] }))
+    conSaleor(ajena(2 * MIN, { events: [evento('CHARGE_ACTION_REQUIRED', '', OTRA_APP), evento(type, psp, OTRA_APP)] }))
     expect(await comprobar()).toEqual({ bloquear: false })
     sinConsultas()
   })
@@ -520,7 +546,7 @@ describe('transacción viva de otra App del mismo checkout (B-3060)', () => {
     ['solo psp sintético de reembolso fallido', [evento('REFUND_FAILURE', 'sin-psp:reembolso-fallido:6f1c2a4e-0000-4000-8000-000000000002', OTRA_APP)]],
     ['sin eventos', []],
   ])('sin indicio de cobro (%s) procede', async (_t, events) => {
-    conSaleor(ajena(5 * MIN, { pspReference: '', events }))
+    conSaleor(ajena(2 * MIN, { pspReference: '', events }))
     expect(await comprobar()).toEqual({ bloquear: false })
     sinConsultas()
   })
@@ -529,11 +555,11 @@ describe('transacción viva de otra App del mismo checkout (B-3060)', () => {
     ['un usuario', USUARIO],
     ['autor desconocido', null],
   ])('creada por %s no bloquea como ajena', (_t, createdBy) => {
-    expect(ajenaViva(ajena(5 * MIN, { createdBy }), APP, AHORA)).toBe(false)
+    expect(ajenaViva(ajena(2 * MIN, { createdBy }), APP, AHORA)).toBe(false)
   })
 
   it('la de un usuario se sigue ignorando sin consultar', async () => {
-    conSaleor(ajena(5 * MIN, { createdBy: USUARIO }))
+    conSaleor(ajena(2 * MIN, { createdBy: USUARIO }))
     expect(await comprobar()).toEqual({ bloquear: false })
     sinConsultas()
   })
@@ -543,14 +569,14 @@ describe('transacción viva de otra App del mismo checkout (B-3060)', () => {
   })
 
   it('sin appId se comporta como hasta ahora: se considera propia y decide Wompi', async () => {
-    vi.mocked(obtenerTransaccionesDelCheckout).mockResolvedValue(respuesta([ajena(5 * MIN)], { appId: undefined }))
+    vi.mocked(obtenerTransaccionesDelCheckout).mockResolvedValue(respuesta([ajena(2 * MIN)], { appId: undefined }))
     getTransaction.mockResolvedValue(wompiTxn('DECLINED'))
     expect(await comprobar()).toEqual({ bloquear: false })
     expect(getTransaction).toHaveBeenCalledWith('psp-ajena', expect.any(AbortSignal))
   })
 
   it('manda sobre una propia cuya consulta fallaría: en_curso sin consultar', async () => {
-    conSaleor(txn('propia', MIN), ajena(5 * MIN))
+    conSaleor(txn('propia', MIN), ajena(2 * MIN))
     getTransaction.mockRejectedValue(new Error('caída'))
     expect(await comprobar()).toEqual({ bloquear: true, message: MENSAJE_PAGO_EN_CURSO })
     sinConsultas()

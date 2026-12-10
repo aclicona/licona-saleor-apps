@@ -5,6 +5,7 @@ import {
   MAX_CANDIDATAS,
   MENSAJE_PAGO_EN_CURSO,
   MENSAJE_SIN_COMPROBAR,
+  TTL_AJENA_MS,
   TTL_BLOQUEO_MS,
   ajenaViva,
   comprobarSegundoCobro,
@@ -243,7 +244,7 @@ describe('transacción viva de otra App del mismo checkout (B-3060)', () => {
   const otraApp = { __typename: 'App', id: OTRA_APP }
   type Eventos = NonNullable<TxOpc['eventos']>
   const pendiente: Eventos = [{ type: 'CHARGE_ACTION_REQUIRED', pspReference: 'wompi-1', createdBy: otraApp }]
-  const ajena = (extra: Partial<TxOpc> = {}) => tx({ n: 2, min: 5, psp: 'wompi-1', autor: otraApp, eventos: pendiente, ...extra })
+  const ajena = (extra: Partial<TxOpc> = {}) => tx({ n: 2, min: 2, psp: 'wompi-1', autor: otraApp, eventos: pendiente, ...extra })
   const buscarAprobado = () => vi.fn().mockResolvedValue([pago('approved')])
   const procede = async (t: ReturnType<typeof tx>) => {
     const buscar = buscarAprobado()
@@ -252,7 +253,7 @@ describe('transacción viva de otra App del mismo checkout (B-3060)', () => {
     expect(buscar).not.toHaveBeenCalled()
   }
 
-  it('de hace 5 min bloquea con «pago en curso» sin llamar a la pasarela, y lo avisa con su id', async () => {
+  it('de hace 2 min bloquea con «pago en curso» sin llamar a la pasarela, y lo avisa con su id', async () => {
     const buscar = buscarAprobado()
     const { p, log } = parametros([ajena()], buscar)
     await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: true, message: MENSAJE_PAGO_EN_CURSO })
@@ -275,8 +276,44 @@ describe('transacción viva de otra App del mismo checkout (B-3060)', () => {
     expect(buscar).not.toHaveBeenCalled()
   })
 
-  it('de hace 31 min procede, aunque tenga psp', async () => {
-    await procede(ajena({ min: 31 }))
+  it('el tope de las ajenas es fijo: 5 minutos; el de las propias sigue en 30', () => {
+    expect(TTL_AJENA_MS).toBe(5 * 60_000)
+    expect(TTL_BLOQUEO_MS).toBe(30 * 60_000)
+  })
+
+  it('a los 4:59 bloquea', async () => {
+    const buscar = buscarAprobado()
+    const { p } = parametros([ajena({ min: 5 - 1 / 60 })], buscar)
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: true, message: MENSAJE_PAGO_EN_CURSO })
+    expect(buscar).not.toHaveBeenCalled()
+  })
+
+  it.each([5, 6, 29])('a los %i min procede sin consultas, aunque tenga psp, y lo avisa con su id', async (min) => {
+    const buscar = buscarAprobado()
+    const { p, log } = parametros([ajena({ min })], buscar)
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: false })
+    expect(buscar).not.toHaveBeenCalled()
+    expect(log.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ ajenasDejadasPasar: [idTx(2)], restanteMs: 10_000 }),
+      expect.any(String),
+    )
+  })
+
+  it.each<[string, Partial<TxOpc>]>([
+    ['de más de 30 min', { min: 31 }],
+    ['con resultado final', { min: 6, eventos: [{ type: 'CHARGE_SUCCESS', pspReference: 'wompi-1' }] }],
+    ['sin indicio de cobro', { min: 6, psp: '', eventos: [] }],
+  ])('una ajena %s procede sin avisar', async (_t, extra) => {
+    const { p, log } = parametros([ajena(extra)], buscarAprobado())
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: false })
+    expect(log.warn).not.toHaveBeenCalled()
+  })
+
+  it('una propia sin preferencia de 20 min sigue siendo candidata', async () => {
+    const buscar = buscarAprobado()
+    const { p } = parametros([tx({ n: 2, min: 20, psp: '', eventos: [{ type: 'CHARGE_ACTION_REQUIRED' }] })], buscar)
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: true, message: MENSAJE_PAGO_EN_CURSO })
+    expect(buscar).toHaveBeenCalledTimes(1)
   })
 
   it.each<[string, string]>([

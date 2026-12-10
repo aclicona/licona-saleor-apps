@@ -12,7 +12,7 @@
  * - Bloquean los pagos `approved`, `authorized`, `pending`, `in_process` e `in_mediation` (dinero cobrado o en camino).
  *   `rejected`, `cancelled`, `refunded` y `charged_back` no: no hay dinero vivo del comprador en esa transacción.
  * - Una transacción de OTRA App del checkout (B-3060) no se puede preguntar a su pasarela: si `ajenaViva`, bloquea
- *   sin consultar nada, con tope de edad `TTL_BLOQUEO_MS`.
+ *   sin consultar nada, con tope de edad `TTL_AJENA_MS` (5 min, B-3061; `TTL_BLOQUEO_MS` es solo de las propias).
  * - Sin tope de edad para las candidatas con preferencia (H-1): un pago en efectivo queda `pending` días.
  * - Ventana de carrera como wompi (M-1): una candidata sin pagos de menos de 30 s y anterior a la mía bloquea.
  *   Pasada la ventana, una preferencia vigente sin pagos NO bloquea (riesgo en `docs/mercadopago-estados.md`).
@@ -117,17 +117,38 @@ function tieneResultadoFinal(t: Transaccion, appId: string | undefined): boolean
 }
 
 /**
- * ¿Transacción de OTRA App que puede estar cobrando este checkout (B-3060)? Todo a la vez: autor App distinta de esta
- * (las de usuarios se ignoran; sin `appId` no se puede afirmar), con indicio de cobro, sin resultado final en Saleor
- * (cobro, o fallo con `pspReference`, también el sintético `sin-cobro:…`) y creada hace menos del TTL. La edad sale de
- * `createdAt`, no del último evento; una fecha ilegible no bloquea. La propia transacción la excluye quien llama.
+ * Tope de las transacciones de OTRA App (B-3061): espera máxima para poder pagar con esta pasarela. Fijo, sin variable
+ * de entorno. Desde ese minuto puede haber doble cobro entre pasarelas (ver `docs/mercadopago-estados.md`).
  */
-export function ajenaViva(t: Transaccion, appId: string | undefined, ahora: Date): boolean {
+export const TTL_AJENA_MS = 5 * 60_000
+
+/** Otra App (no un usuario) con indicio de cobro y sin resultado final, sin mirar la edad. */
+function ajenaSinFinal(t: Transaccion, appId: string | undefined): boolean {
   if (appId === undefined || t.createdBy?.__typename !== 'App' || t.createdBy.id === appId) return false
   const conFinal = t.events.some(
     (e) => e.type === 'CHARGE_SUCCESS' || (e.type === 'CHARGE_FAILURE' && Boolean(e.pspReference)),
   )
-  return conIndicioDeCobro(t) && !conFinal && ahora.getTime() - Date.parse(t.createdAt) < TTL_BLOQUEO_MS
+  return conIndicioDeCobro(t) && !conFinal
+}
+
+/** Ajenas sin final que ya pasaron el tope corto pero no los 30 min: se dejan pasar y se avisa (B-3061). */
+function ajenasDejadasPasar(transacciones: readonly Transaccion[], miId: string, appId: string | undefined, ahora: Date): string[] {
+  return transacciones
+    .filter((t) => {
+      const edad = ahora.getTime() - Date.parse(t.createdAt)
+      return t.id !== miId && edad >= TTL_AJENA_MS && edad < TTL_BLOQUEO_MS && ajenaSinFinal(t, appId)
+    })
+    .map((t) => t.id)
+}
+
+/**
+ * ¿Transacción de OTRA App que puede estar cobrando este checkout (B-3060)? Todo a la vez: autor App distinta de esta
+ * (las de usuarios se ignoran; sin `appId` no se puede afirmar), con indicio de cobro, sin resultado final en Saleor
+ * (cobro, o fallo con `pspReference`, también el sintético `sin-cobro:…`) y creada hace menos de `TTL_AJENA_MS`. La edad sale de
+ * `createdAt`, no del último evento; una fecha ilegible no bloquea. La propia transacción la excluye quien llama.
+ */
+export function ajenaViva(t: Transaccion, appId: string | undefined, ahora: Date): boolean {
+  return ajenaSinFinal(t, appId) && ahora.getTime() - Date.parse(t.createdAt) < TTL_AJENA_MS
 }
 
 /** ¿Llegó a crearse una preferencia? Su id queda como `pspReference` de la transacción o de algún evento. */
@@ -207,6 +228,13 @@ export async function comprobarSegundoCobro(p: ParametrosGuardia): Promise<Resul
       'Guardia de segundo cobro: otra App tiene un cobro vivo en este checkout; no se crea otra preferencia',
     )
     return { bloquear: true, message: MENSAJE_PAGO_EN_CURSO }
+  }
+  const dejadasPasar = ajenasDejadasPasar(transacciones, p.transactionId, appId, ahora)
+  if (dejadasPasar.length > 0) {
+    p.log.warn(
+      { ajenasDejadasPasar: dejadasPasar, restanteMs: p.restanteMs() },
+      'Guardia de segundo cobro: cobro sin resultado de otra App con más de 5 min; ya no bloquea',
+    )
   }
   const candidatas = seleccionarCandidatas(transacciones, p.transactionId, appId, ahora)
   if (candidatas.length === 0) return { bloquear: false }

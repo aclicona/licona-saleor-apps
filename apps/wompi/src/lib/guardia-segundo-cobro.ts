@@ -78,17 +78,38 @@ function tieneResultadoFinal(t: TransaccionDeCheckout, appId: string | undefined
 }
 
 /**
- * ¿Transacción de OTRA App que puede estar cobrando este checkout (B-3060)? Todo a la vez: autor App distinta de esta
- * (las de usuarios se ignoran; sin `appId` no se puede afirmar), con indicio de cobro, sin resultado final en Saleor
- * (cobro, o fallo con `pspReference`, también el sintético `sin-cobro:…`) y creada hace menos del TTL. La edad sale de
- * `createdAt`, no del último evento; una fecha ilegible no bloquea. La propia transacción la excluye quien llama.
+ * Tope de las transacciones de OTRA App (B-3061): espera máxima para poder pagar con esta pasarela. Fijo, sin variable
+ * de entorno. Desde ese minuto puede haber doble cobro entre pasarelas (ver `docs/wompi-estados.md`).
  */
-export function ajenaViva(t: TransaccionDeCheckout, appId: string | undefined, ahora: Date): boolean {
+export const TTL_AJENA_MS = 5 * 60_000
+
+/** Otra App (no un usuario) con indicio de cobro y sin resultado final, sin mirar la edad. */
+function ajenaSinFinal(t: TransaccionDeCheckout, appId: string | undefined): boolean {
   if (appId === undefined || t.createdBy?.__typename !== 'App' || t.createdBy.id === appId) return false
   const conFinal = t.events.some(
     (e) => e.type === 'CHARGE_SUCCESS' || (e.type === 'CHARGE_FAILURE' && Boolean(e.pspReference)),
   )
-  return conIndicioDeCobro(t) && !conFinal && ahora.getTime() - Date.parse(t.createdAt) < ttlBloqueoMs()
+  return conIndicioDeCobro(t) && !conFinal
+}
+
+/** Ajenas sin final que ya pasaron el tope corto pero no los 30 min: se dejan pasar y se avisa (B-3061). */
+function ajenasDejadasPasar(transacciones: readonly TransaccionDeCheckout[], miId: string, appId: string | undefined, ahora: Date): string[] {
+  return transacciones
+    .filter((t) => {
+      const edad = ahora.getTime() - Date.parse(t.createdAt)
+      return t.id !== miId && edad >= TTL_AJENA_MS && edad < TTL_POR_DEFECTO_MIN * 60_000 && ajenaSinFinal(t, appId)
+    })
+    .map((t) => t.id)
+}
+
+/**
+ * ¿Transacción de OTRA App que puede estar cobrando este checkout (B-3060)? Todo a la vez: autor App distinta de esta
+ * (las de usuarios se ignoran; sin `appId` no se puede afirmar), con indicio de cobro, sin resultado final en Saleor
+ * (cobro, o fallo con `pspReference`, también el sintético `sin-cobro:…`) y creada hace menos de `TTL_AJENA_MS`. La edad sale de
+ * `createdAt`, no del último evento; una fecha ilegible no bloquea. La propia transacción la excluye quien llama.
+ */
+export function ajenaViva(t: TransaccionDeCheckout, appId: string | undefined, ahora: Date): boolean {
+  return ajenaSinFinal(t, appId) && ahora.getTime() - Date.parse(t.createdAt) < TTL_AJENA_MS
 }
 
 /**
@@ -233,6 +254,13 @@ export async function comprobarSegundoCobro(p: ParametrosGuardia): Promise<Resul
       'Guardia de segundo cobro: otra App tiene un cobro vivo en este checkout; no se crea otro',
     )
     return { bloquear: true, message: MENSAJE_PAGO_EN_CURSO }
+  }
+  const dejadasPasar = ajenasDejadasPasar(transacciones, p.transactionId, appId, ahora)
+  if (dejadasPasar.length > 0) {
+    p.log.warn(
+      { ajenasDejadasPasar: dejadasPasar, restanteMs: p.restanteMs() },
+      'Guardia de segundo cobro: cobro sin resultado de otra App con más de 5 min; ya no bloquea',
+    )
   }
   const { candidatas, vencidas } = seleccionarCandidatas(transacciones, {
     miId: p.transactionId,

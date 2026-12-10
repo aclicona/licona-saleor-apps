@@ -75,9 +75,11 @@ conocido, o si Saleor no devuelve `app`, no se descarta), creada hace menos del 
 actual; `createdBy` es una App distinta de esta (las de usuarios/staff se ignoran; si Saleor no devuelve `app` o
 `createdBy`, vale el criterio de las propias); tiene indicio de cobro (abajo); Saleor no le conoce resultado final
 (`CHARGE_SUCCESS`, o `CHARGE_FAILURE` con `pspReference`, también el sintético `sin-cobro:…`); y su `createdAt` es de
-hace menos del TTL (no cuenta el último evento; una fecha ilegible no bloquea). No se consulta la pasarela ajena ni
-Wompi; queda un `warn` con el id. Consecuencia: quien abandona el pago en la otra pasarela sin que esta reporte un
-fallo con `pspReference` espera hasta el TTL para pagar con Wompi.
+hace menos de **5 minutos** (`TTL_AJENA_MS`, fijo y sin variable de entorno, B-3061; no cuenta el último evento; una
+fecha ilegible no bloquea). No se consulta la pasarela ajena ni Wompi; queda un `warn` con el id. Consecuencia: quien
+abandona el pago en la otra pasarela sin que esta reporte un fallo con `pspReference` espera como mucho 5 min para
+pagar con Wompi. A cambio, **el riesgo de doble cobro entre pasarelas empieza en el minuto 5**: la preferencia de
+Mercado Pago sigue pagable 30 min. Entre los 5 y los 30 min se deja pasar y queda un `warn` con el id.
 
 **Resultado final** (de las propias): `CHARGE_SUCCESS`, o `CHARGE_FAILURE` que traiga `pspReference`, **o que haya creado esta
 App en una transacción sin ningún indicio de cobro**. Indicio es un `pspReference` en la transacción o en
@@ -111,7 +113,8 @@ valida contra el esquema con `SALEOR_SCHEMA_PATH=<schema.graphql> pnpm --filter 
 | Candidata más antigua que el TTL | no bloquea; log `warn` si tenía `pspReference` |
 | `action.amount <= 0` (Saleor ya descontó lo cobrado) | rechaza antes de hablar con Wompi: «El carrito no tiene saldo por cobrar» |
 
-**TTL:** 30 minutos; `WOMPI_BLOQUEO_PENDIENTE_MIN` (entero positivo; inválido → 30). El rechazo es
+**TTL (propias):** 30 minutos; `WOMPI_BLOQUEO_PENDIENTE_MIN` (entero positivo; inválido → 30). No aplica a las de otra
+App, cuyo tope es de 5 min fijo (B-3061, arriba). El rechazo es
 `CHARGE_FAILURE` sin `pspReference`, `data` ni `actions`: para esa transacción no se creó nada en Wompi, así
 que no contradice el contrato B-1061.
 
@@ -124,12 +127,12 @@ guardia haya dejado de bloquearla.
 
 **Límites conocidos** (la guardia no los cubre):
 
-- Cobro pendiente de otra App con más del TTL (p. ej. efectivo `pending` días en Mercado Pago, o una transacción
+- Cobro pendiente de otra App con 5 min o más (p. ej. efectivo `pending` días en Mercado Pago, o una transacción
   reutilizada por un reintento cuyo `createdAt` es viejo): ya no bloquea y puede haber doble cobro.
 - Dos inicios casi simultáneos en pasarelas distintas: ninguno tiene aún indicio de cobro en Saleor y ambos proceden.
 - **Antes de encender Mercado Pago** hay que probar en real el cruce en ambos sentidos (iniciar en una pasarela e
   intentar en la otra, y al revés), incluido el rechazo de tarjeta (siguiente punto).
-- **Un rechazo de tarjeta en Mercado Pago bloquea el paso a Wompi** hasta 30 min (el TTL) desde el `createdAt` de esa
+- **Un rechazo de tarjeta en Mercado Pago bloquea el paso a Wompi** hasta 5 min desde el `createdAt` de esa
   transacción: Mercado Pago lo reporta como `CHARGE_ACTION_REQUIRED`, no como fallo final.
 - `transactionInitialize` con `amount` explícito sobre un checkout ya cobrado: Saleor usa ese importe y las
   transacciones cobradas no son candidatas. El storefront no envía `amount`.

@@ -209,7 +209,7 @@ describe('TRANSACTION_INITIALIZE_SESSION encendido: preferencia de Checkout Pro'
     const otra = {
       id: Buffer.from('TransactionItem:00000000-0000-4000-8000-000000000002').toString('base64'),
       pspReference: 'wompi-1',
-      createdAt: new Date(AHORA.getTime() - 5 * 60_000).toISOString(),
+      createdAt: new Date(AHORA.getTime() - 2 * 60_000).toISOString(),
       createdBy: otraApp,
       events: [{ type: 'CHARGE_ACTION_REQUIRED', pspReference: 'wompi-1', createdBy: otraApp }],
     }
