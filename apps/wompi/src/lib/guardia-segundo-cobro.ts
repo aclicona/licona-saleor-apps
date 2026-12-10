@@ -1,6 +1,7 @@
 /**
  * Guardia de segundo cobro (B-2616): antes de crear una transacción en Wompi se comprueba que el checkout no
- * tenga otra viva. Saleor solo sabe lo que se le ha reportado, así que quien decide es Wompi.
+ * tenga otra viva. Saleor solo sabe lo que se le ha reportado, así que quien decide sobre las transacciones propias
+ * es Wompi. Sobre las de otra App (B-3060) no se puede preguntar a su pasarela: decide lo que Saleor tiene anotado.
  * Tabla de decisión y TTL: `docs/wompi-estados.md`.
  */
 
@@ -74,6 +75,20 @@ function tieneResultadoFinal(t: TransaccionDeCheckout, appId: string | undefined
       (e.type === 'CHARGE_FAILURE' &&
         (Boolean(e.pspReference) || (esNuestraApp(e.createdBy, appId) && !conIndicioDeCobro(t)))),
   )
+}
+
+/**
+ * ¿Transacción de OTRA App que puede estar cobrando este checkout (B-3060)? Todo a la vez: autor App distinta de esta
+ * (las de usuarios se ignoran; sin `appId` no se puede afirmar), con indicio de cobro, sin resultado final en Saleor
+ * (cobro, o fallo con `pspReference`, también el sintético `sin-cobro:…`) y creada hace menos del TTL. La edad sale de
+ * `createdAt`, no del último evento; una fecha ilegible no bloquea. La propia transacción la excluye quien llama.
+ */
+export function ajenaViva(t: TransaccionDeCheckout, appId: string | undefined, ahora: Date): boolean {
+  if (appId === undefined || t.createdBy?.__typename !== 'App' || t.createdBy.id === appId) return false
+  const conFinal = t.events.some(
+    (e) => e.type === 'CHARGE_SUCCESS' || (e.type === 'CHARGE_FAILURE' && Boolean(e.pspReference)),
+  )
+  return conIndicioDeCobro(t) && !conFinal && ahora.getTime() - Date.parse(t.createdAt) < ttlBloqueoMs()
 }
 
 /**
@@ -211,6 +226,14 @@ export async function comprobarSegundoCobro(p: ParametrosGuardia): Promise<Resul
   }
 
   const ahora = new Date()
+  const ajena = transacciones.find((t) => t.id !== p.transactionId && ajenaViva(t, appId, ahora))
+  if (ajena) {
+    p.log.warn(
+      { decision: 'en_curso', transaccionAjena: ajena.id, restanteMs: p.restanteMs() },
+      'Guardia de segundo cobro: otra App tiene un cobro vivo en este checkout; no se crea otro',
+    )
+    return { bloquear: true, message: MENSAJE_PAGO_EN_CURSO }
+  }
   const { candidatas, vencidas } = seleccionarCandidatas(transacciones, {
     miId: p.transactionId,
     appId,

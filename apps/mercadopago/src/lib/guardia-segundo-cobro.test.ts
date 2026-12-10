@@ -6,6 +6,7 @@ import {
   MENSAJE_PAGO_EN_CURSO,
   MENSAJE_SIN_COMPROBAR,
   TTL_BLOQUEO_MS,
+  ajenaViva,
   comprobarSegundoCobro,
   type ParametrosGuardia,
 } from './guardia-segundo-cobro.js'
@@ -99,7 +100,6 @@ describe('guardia de segundo cobro de Mercado Pago (B-2820)', () => {
   describe('qué transacciones son candidatas', () => {
     const casos: Array<[string, ReturnType<typeof tx>]> = [
       ['la propia', tx({ n: 1 })],
-      ['de otra App', tx({ n: 2, autor: { __typename: 'App', id: OTRA_APP } })],
       ['de un usuario', tx({ n: 2, autor: { __typename: 'User' } })],
       ['ya cobrada (CHARGE_SUCCESS)', tx({ n: 2, eventos: [{ type: 'CHARGE_SUCCESS', pspReference: '77' }] })],
       ['fallada con psp', tx({ n: 2, psp: '', eventos: [{ type: 'CHARGE_FAILURE', pspReference: 'pref-9' }] })],
@@ -236,5 +236,78 @@ describe('guardia de segundo cobro de Mercado Pago (B-2820)', () => {
       throw new Error('boom')
     })
     await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: true, message: MENSAJE_SIN_COMPROBAR })
+  })
+})
+
+describe('transacción viva de otra App del mismo checkout (B-3060)', () => {
+  const otraApp = { __typename: 'App', id: OTRA_APP }
+  type Eventos = NonNullable<TxOpc['eventos']>
+  const pendiente: Eventos = [{ type: 'CHARGE_ACTION_REQUIRED', pspReference: 'wompi-1', createdBy: otraApp }]
+  const ajena = (extra: Partial<TxOpc> = {}) => tx({ n: 2, min: 5, psp: 'wompi-1', autor: otraApp, eventos: pendiente, ...extra })
+  const buscarAprobado = () => vi.fn().mockResolvedValue([pago('approved')])
+  const procede = async (t: ReturnType<typeof tx>) => {
+    const buscar = buscarAprobado()
+    const { p } = parametros([t], buscar)
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: false })
+    expect(buscar).not.toHaveBeenCalled()
+  }
+
+  it('de hace 5 min bloquea con «pago en curso» sin llamar a la pasarela, y lo avisa con su id', async () => {
+    const buscar = buscarAprobado()
+    const { p, log } = parametros([ajena()], buscar)
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: true, message: MENSAJE_PAGO_EN_CURSO })
+    expect(buscar).not.toHaveBeenCalled()
+    expect(log.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ decision: 'en_curso', transaccionAjena: idTx(2), restanteMs: 10_000 }),
+      expect.any(String),
+    )
+  })
+
+  it('solo con CHARGE_ACTION_REQUIRED sin psp (estado desconocido) también bloquea', async () => {
+    const { p } = parametros([ajena({ psp: '', eventos: [{ type: 'CHARGE_ACTION_REQUIRED' }] })], buscarAprobado())
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: true, message: MENSAJE_PAGO_EN_CURSO })
+  })
+
+  it('de hace 31 min procede, aunque tenga psp', async () => {
+    await procede(ajena({ min: 31 }))
+  })
+
+  it.each<[string, string]>([
+    ['CHARGE_SUCCESS', 'wompi-1'],
+    ['CHARGE_FAILURE', 'wompi-1'],
+    ['CHARGE_FAILURE', 'sin-cobro:6f1c2a4e-0000-4000-8000-000000000001'],
+  ])('con %s (%s) ya tiene resultado final: procede', async (type, pspReference) => {
+    await procede(ajena({ eventos: [...pendiente, { type, pspReference }] }))
+  })
+
+  it.each<[string, Eventos]>([
+    ['solo CHARGE_FAILURE sin psp', [{ type: 'CHARGE_FAILURE' }]],
+    ['solo psp sintético de reembolso fallido', [{ type: 'REFUND_FAILURE', pspReference: 'sin-psp:reembolso-fallido:6f1c2a4e-0000-4000-8000-000000000002' }]],
+    ['sin eventos', []],
+  ])('sin indicio de cobro (%s) procede', async (_t, eventos) => {
+    await procede(ajena({ psp: '', eventos }))
+  })
+
+  it('creada por un usuario o sin autor conocido no bloquea como ajena', async () => {
+    await procede(ajena({ autor: { __typename: 'User' } }))
+    expect(ajenaViva(ajena({ autor: null }), APP, AHORA)).toBe(false)
+  })
+
+  it('con createdAt ilegible no bloquea', () => {
+    expect(ajenaViva({ ...ajena(), createdAt: '' }, APP, AHORA)).toBe(false)
+  })
+
+  it('sin appId se comporta como hasta ahora: se considera propia y decide Mercado Pago', async () => {
+    const buscar = vi.fn().mockResolvedValue([pago('rejected')])
+    const { p } = parametros([ajena()], buscar, { appId: undefined })
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: false })
+    expect(buscar).toHaveBeenCalledTimes(1)
+  })
+
+  it('manda sobre una propia cuya consulta fallaría: en_curso sin consultar', async () => {
+    const buscar = vi.fn().mockRejectedValue(new MercadoPagoSinRespuesta('x', true))
+    const { p } = parametros([tx({ n: 3 }), ajena()], buscar)
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: true, message: MENSAJE_PAGO_EN_CURSO })
+    expect(buscar).not.toHaveBeenCalled()
   })
 })

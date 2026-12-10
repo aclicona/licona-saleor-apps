@@ -64,6 +64,19 @@ describe('guardia de segundo cobro en transaction-initialize (B-2616)', () => {
     expect(createTransaction).not.toHaveBeenCalled()
   })
 
+  it('con un cobro vivo de otra App rechaza sin pspReference, data ni actions, sin consultar Wompi (B-3060)', async () => {
+    const createdBy = { __typename: 'App', id: 'otra-app' }
+    vi.mocked(obtenerTransaccionesDelCheckout).mockResolvedValue({
+      appId: 'esta-app',
+      transacciones: [{ ...otra().transacciones[0]!, createdBy }],
+      erroresParciales: [],
+    })
+
+    expect(await ejecutar()).toEqual({ result: 'CHARGE_FAILURE', amount: 120_000, message: 'Ya hay un pago en curso para este carrito' })
+    expect(getTransaction).not.toHaveBeenCalled()
+    expect(createTransaction).not.toHaveBeenCalled()
+  })
+
   it('si Wompi falla al comprobar rechaza con mensaje fijo', async () => {
     getTransaction.mockRejectedValue(new Error('secreto-interno'))
 

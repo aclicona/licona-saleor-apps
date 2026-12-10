@@ -11,6 +11,8 @@
  *   pspReference de una transacción en curso es la preferencia, no un pago, y los pagos cuelgan de la referencia.
  * - Bloquean los pagos `approved`, `authorized`, `pending`, `in_process` e `in_mediation` (dinero cobrado o en camino).
  *   `rejected`, `cancelled`, `refunded` y `charged_back` no: no hay dinero vivo del comprador en esa transacción.
+ * - Una transacción de OTRA App del checkout (B-3060) no se puede preguntar a su pasarela: si `ajenaViva`, bloquea
+ *   sin consultar nada, con tope de edad `TTL_BLOQUEO_MS`.
  * - Sin tope de edad para las candidatas con preferencia (H-1): un pago en efectivo queda `pending` días.
  * - Ventana de carrera como wompi (M-1): una candidata sin pagos de menos de 30 s y anterior a la mía bloquea.
  *   Pasada la ventana, una preferencia vigente sin pagos NO bloquea (riesgo en `docs/mercadopago-estados.md`).
@@ -114,6 +116,20 @@ function tieneResultadoFinal(t: Transaccion, appId: string | undefined): boolean
   )
 }
 
+/**
+ * ¿Transacción de OTRA App que puede estar cobrando este checkout (B-3060)? Todo a la vez: autor App distinta de esta
+ * (las de usuarios se ignoran; sin `appId` no se puede afirmar), con indicio de cobro, sin resultado final en Saleor
+ * (cobro, o fallo con `pspReference`, también el sintético `sin-cobro:…`) y creada hace menos del TTL. La edad sale de
+ * `createdAt`, no del último evento; una fecha ilegible no bloquea. La propia transacción la excluye quien llama.
+ */
+export function ajenaViva(t: Transaccion, appId: string | undefined, ahora: Date): boolean {
+  if (appId === undefined || t.createdBy?.__typename !== 'App' || t.createdBy.id === appId) return false
+  const conFinal = t.events.some(
+    (e) => e.type === 'CHARGE_SUCCESS' || (e.type === 'CHARGE_FAILURE' && Boolean(e.pspReference)),
+  )
+  return conIndicioDeCobro(t) && !conFinal && ahora.getTime() - Date.parse(t.createdAt) < TTL_BLOQUEO_MS
+}
+
 /** ¿Llegó a crearse una preferencia? Su id queda como `pspReference` de la transacción o de algún evento. */
 function conPreferencia(t: Transaccion): boolean {
   return Boolean(t.pspReference) || t.events.some(conPspDeMercadoPago)
@@ -184,6 +200,14 @@ export async function comprobarSegundoCobro(p: ParametrosGuardia): Promise<Resul
 
   const appId = typeof p.appId === 'string' && p.appId !== '' ? p.appId : undefined
   const ahora = (p.ahora ?? (() => new Date()))()
+  const ajena = transacciones.find((t) => t.id !== p.transactionId && ajenaViva(t, appId, ahora))
+  if (ajena) {
+    p.log.warn(
+      { decision: 'en_curso', transaccionAjena: ajena.id, restanteMs: p.restanteMs() },
+      'Guardia de segundo cobro: otra App tiene un cobro vivo en este checkout; no se crea otra preferencia',
+    )
+    return { bloquear: true, message: MENSAJE_PAGO_EN_CURSO }
+  }
   const candidatas = seleccionarCandidatas(transacciones, p.transactionId, appId, ahora)
   if (candidatas.length === 0) return { bloquear: false }
 

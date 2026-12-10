@@ -237,11 +237,26 @@ inicio pide `recipient { id }` y `sourceObject.transactions`, los mismos campos 
 el esquema del fork), y cada candidata se consulta por su `external_reference`. Candidatas: otras transacciones del
 checkout creadas por esta App y sin resultado final; las que tienen preferencia (`pspReference` en la transacción o
 en un evento) **sin tope de edad** — un pago en efectivo queda `pending` días —, las que no, solo si tienen menos de
-30 min. Máximo 5, las más recientes, consultas en paralelo con tope de 4 s. Bloquean los pagos `approved`,
+30 min (las de otra App, más abajo). Máximo 5, las más recientes, consultas en paralelo con tope de 4 s. Bloquean los pagos `approved`,
 `authorized`, `pending`, `in_process` e `in_mediation`; si MP no contesta sobre alguna, bloquea con «reintente».
 Ventana de carrera de wompi: una candidata sin pagos creada hace menos de 30 s y anterior a la transacción actual
 bloquea con «pago en curso» (el comprador puede estar pagándola ahora). Sin datos del checkout deja pasar
 (fail-open, como wompi).
+
+**Transacción viva de otra App (B-3060).** Antes de consultar nada, una transacción del checkout creada por otra App
+(p. ej. Wompi) rechaza el inicio con «Ya hay un pago en curso para este carrito» si cumple **todo**: no es la actual;
+`createdBy` es una App distinta de esta (las de usuarios/staff se ignoran; sin `recipient.id` o sin autor, vale el
+criterio de las propias); tiene indicio de cobro (`pspReference` real en la transacción o en un evento, o un
+`CHARGE_ACTION_REQUIRED`); Saleor no le conoce resultado final (`CHARGE_SUCCESS`, o `CHARGE_FAILURE` con
+`pspReference`, también el sintético `sin-cobro:…`); y su `createdAt` es de hace menos de 30 min (no cuenta el último
+evento). No se llama a ninguna pasarela; queda un `warn` con el id. Consecuencia: quien abandona el pago en la otra
+pasarela sin que esta reporte un fallo con `pspReference` espera hasta 30 min para pagar con Mercado Pago.
+
+**Hueco residual:** un cobro pendiente de otra App con más de 30 min (o cuya transacción, reutilizada por un reintento,
+tiene un `createdAt` viejo) ya no bloquea; dos inicios casi simultáneos en pasarelas distintas tampoco, porque ninguno
+tiene aún indicio en Saleor. **Antes de encender Mercado Pago** hay que probar en real el cruce en ambos sentidos
+(iniciar en Wompi e intentar con Mercado Pago, y al revés). En particular, la guardia de Wompi deja de bloquear por
+un pago en efectivo `pending` de Mercado Pago pasado su TTL (30 min por defecto), aunque ese pago siga vivo.
 
 **Riesgo conocido:** pasados esos 30 s, una candidata con la preferencia aún vigente y **sin pagos** no bloquea, así
 que el comprador puede tener dos preferencias pagables a la vez (dos pestañas). Si paga ambas hay doble cobro;

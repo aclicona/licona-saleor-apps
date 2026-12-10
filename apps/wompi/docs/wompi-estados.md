@@ -64,13 +64,22 @@ tardío de otro intento con la misma reference» en `src/webhooks/wompi-incoming
 
 Antes de crear una transacción en Wompi (tras validar CARD/PSE y antes del acceptance token),
 `src/lib/guardia-segundo-cobro.ts` lee las transacciones del checkout en Saleor (`checkout.transactions`,
-permiso `HANDLE_PAYMENTS`, timeout 4 s) y pregunta a Wompi por las que siguen abiertas. Saleor solo sabe lo
-que se le reportó: **la verdad es Wompi**. Solo aplica si `sourceObject.id` es un Checkout.
+permiso `HANDLE_PAYMENTS`, timeout 4 s) y pregunta a Wompi por las propias que siguen abiertas. Saleor solo sabe lo
+que se le reportó: **para las propias, la verdad es Wompi** (las de otra App, abajo). Solo aplica si `sourceObject.id` es un Checkout.
 
 **Candidata:** otra transacción del checkout **de esta App** (`createdBy` frente a `app { id }`; sin autor
 conocido, o si Saleor no devuelve `app`, no se descarta), creada hace menos del TTL y sin resultado final.
 
-**Resultado final:** `CHARGE_SUCCESS`, o `CHARGE_FAILURE` que traiga `pspReference`, **o que haya creado esta
+**Transacción viva de otra App (B-3060).** Antes de consultar nada, una transacción del checkout creada por otra App
+(p. ej. Mercado Pago) rechaza el inicio con «Ya hay un pago en curso para este carrito» si cumple **todo**: no es la
+actual; `createdBy` es una App distinta de esta (las de usuarios/staff se ignoran; si Saleor no devuelve `app` o
+`createdBy`, vale el criterio de las propias); tiene indicio de cobro (abajo); Saleor no le conoce resultado final
+(`CHARGE_SUCCESS`, o `CHARGE_FAILURE` con `pspReference`, también el sintético `sin-cobro:…`); y su `createdAt` es de
+hace menos del TTL (no cuenta el último evento; una fecha ilegible no bloquea). No se consulta la pasarela ajena ni
+Wompi; queda un `warn` con el id. Consecuencia: quien abandona el pago en la otra pasarela sin que esta reporte un
+fallo con `pspReference` espera hasta el TTL para pagar con Wompi.
+
+**Resultado final** (de las propias): `CHARGE_SUCCESS`, o `CHARGE_FAILURE` que traiga `pspReference`, **o que haya creado esta
 App en una transacción sin ningún indicio de cobro**. Indicio es un `pspReference` en la transacción o en
 cualquiera de sus eventos, o un evento `CHARGE_ACTION_REQUIRED` (la respuesta de estado desconocido, que va sin
 `pspReference`). Wompi admite una sola transacción por `reference`, así que con indicio decide Wompi: cubre el
@@ -91,7 +100,8 @@ valida contra el esquema con `SALEOR_SCHEMA_PATH=<schema.graphql> pnpm --filter 
 
 | Situación | Resultado |
 |---|---|
-| Sin candidatas | procede |
+| Transacción viva de otra App (B-3060) | rechaza: «Ya hay un pago en curso para este carrito», sin consultar Wompi |
+| Sin candidatas (y sin lo anterior) | procede |
 | Alguna candidata `PENDING` o `APPROVED` en Wompi (o con un estado desconocido) | rechaza: «Ya hay un pago en curso para este carrito» |
 | Todas `DECLINED`, `ERROR` o `VOIDED` | procede |
 | Sin rastro en Wompi (búsqueda por reference vacía, o 404 al consultar por id) | procede, salvo carrera |
@@ -114,6 +124,11 @@ guardia haya dejado de bloquearla.
 
 **Límites conocidos** (la guardia no los cubre):
 
+- Cobro pendiente de otra App con más del TTL (p. ej. efectivo `pending` días en Mercado Pago, o una transacción
+  reutilizada por un reintento cuyo `createdAt` es viejo): ya no bloquea y puede haber doble cobro.
+- Dos inicios casi simultáneos en pasarelas distintas: ninguno tiene aún indicio de cobro en Saleor y ambos proceden.
+- **Antes de encender Mercado Pago** hay que probar en real el cruce en ambos sentidos (iniciar en una pasarela e
+  intentar en la otra, y al revés).
 - `transactionInitialize` con `amount` explícito sobre un checkout ya cobrado: Saleor usa ese importe y las
   transacciones cobradas no son candidatas. El storefront no envía `amount`.
 - La edad (TTL y ventana de carrera) compara el reloj de la App con el `createdAt` de Saleor; un desfase entre

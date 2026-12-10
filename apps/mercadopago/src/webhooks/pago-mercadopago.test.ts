@@ -204,6 +204,21 @@ describe('TRANSACTION_INITIALIZE_SESSION encendido: preferencia de Checkout Pro'
     expect(peticiones(f).map((p) => p.metodo)).toEqual(['GET'])
   })
 
+  it('guardia: cobro vivo de otra App del checkout → CHARGE_FAILURE sin pspReference y sin llamar a Mercado Pago (B-3060)', async () => {
+    const otraApp = { __typename: 'App', id: 'QXBwOjI=' }
+    const otra = {
+      id: Buffer.from('TransactionItem:00000000-0000-4000-8000-000000000002').toString('base64'),
+      pspReference: 'wompi-1',
+      createdAt: new Date(AHORA.getTime() - 5 * 60_000).toISOString(),
+      createdBy: otraApp,
+      events: [{ type: 'CHARGE_ACTION_REQUIRED', pspReference: 'wompi-1', createdBy: otraApp }],
+    }
+    const f = fetchDoble({ crear: () => Promise.resolve(json(PREF, 201)) })
+    const { promesa } = inicio({ ...INICIO, sourceObject: { ...INICIO.sourceObject, transactions: [otra] } }, f)
+    expect((await promesa).body).toEqual({ result: 'CHARGE_FAILURE', amount: 120000, message: MENSAJE_PAGO_EN_CURSO })
+    expect(f).not.toHaveBeenCalled()
+  })
+
   it.each(['http://www.mercadopago.com.co/checkout/v1/redirect?pref_id=x', 'https://mercadopago.com.co.atacante.example/pagar', 'https://evil.example/mercadopago.com'])(
     'init_point fuera de Mercado Pago (%s) → respuesta inválida: CHARGE_FAILURE sin data (L-1)',
     async (initPoint) => {
