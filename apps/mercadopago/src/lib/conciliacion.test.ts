@@ -7,6 +7,7 @@ import {
   MENSAJE_PREFERENCIA_VENCIDA,
   MENSAJE_REEMBOLSO_NO_REGISTRADO,
   conciliarMercadoPago,
+  gruposConDobleCobro,
   nuevaMemoriaConciliacion,
   type DependenciasConciliacion,
   type MemoriaConciliacion,
@@ -327,6 +328,93 @@ describe('cobros: transacciones abiertas (CHARGE_ACTION_REQUIRED sin resultado f
     const m = montar({ abiertas: [abierta(), abierta({ id: txId(2) })], reporte: vi.fn().mockRejectedValueOnce(new Error('x')).mockResolvedValue({ alreadyProcessed: false, errors: [] }) as never })
     const r = await m.correr()
     expect(r.cobros).toMatchObject({ errores: 1, cerradas: 1 })
+  })
+})
+
+const cobrada = (n: number, extra: Partial<TransaccionConciliable> = {}): TransaccionConciliable =>
+  abierta({
+    id: txId(n),
+    chargedAmount: 120000,
+    checkoutId: 'Q2hlY2tvdXQ6MQ==',
+    orderId: null,
+    events: [ev('CHARGE_REQUEST', { pspReference: null }), ev('CHARGE_ACTION_REQUIRED'), ev('CHARGE_SUCCESS', { pspReference: String(550 + n) })],
+    ...extra,
+  })
+const AJENA = { createdBy: { __typename: 'App', id: 'QXBwOjI=' } }
+const avisoDoble = expect.stringContaining('posible doble cobro. Revisión humana')
+
+describe('B-3071: dos transacciones cobradas del mismo carrito o pedido', () => {
+  it('mismo checkout → un solo error de revisión humana; ni reporta a Saleor ni consulta Mercado Pago', async () => {
+    const m = montar({ abiertas: [cobrada(2), cobrada(1)] })
+    const r = await m.correr()
+    expect(m.log.error).toHaveBeenCalledTimes(1)
+    expect(m.log.error).toHaveBeenCalledWith(
+      {
+        orderId: null,
+        checkoutId: 'Q2hlY2tvdXQ6MQ==',
+        transacciones: [
+          { transactionId: txId(1), importe: 120000, psp: ['551'] },
+          { transactionId: txId(2), importe: 120000, psp: ['552'] },
+        ].sort((a, b) => (a.transactionId < b.transactionId ? -1 : 1)),
+        revisionHumana: true,
+      },
+      avisoDoble,
+    )
+    expect(m.log.fatal).not.toHaveBeenCalled()
+    expect(m.saleor.reportarEvento).not.toHaveBeenCalled()
+    expect(m.mercadopago.buscarPagosPorReferencia).not.toHaveBeenCalled()
+    expect(r.cobros).toMatchObject({ doblesCobros: 1, revisionHumana: 1, candidatas: 0 })
+  })
+
+  it('mismo pedido con checkout nulo (carrito ya convertido) → marca', async () => {
+    const enPedido = { checkoutId: null, orderId: 'T3JkZXI6MQ==' }
+    const m = montar({ abiertas: [cobrada(1, enPedido), cobrada(2, enPedido)] })
+    const r = await m.correr()
+    expect(m.log.error).toHaveBeenCalledWith(expect.objectContaining({ orderId: 'T3JkZXI6MQ==', revisionHumana: true }), avisoDoble)
+    expect(r.cobros).toMatchObject({ doblesCobros: 1 })
+  })
+
+  it.each([
+    ['en checkouts distintos', [cobrada(1), cobrada(2, { checkoutId: 'Q2hlY2tvdXQ6Mg==' })]],
+    ['una con chargedAmount 0 (reembolsada)', [cobrada(1), cobrada(2, { chargedAmount: 0 })]],
+    ['una pendiente sin CHARGE_SUCCESS', [cobrada(1), cobrada(2, { events: [ev('CHARGE_ACTION_REQUIRED', { createdAt: hace(0) })] })]],
+    ['dos ajenas', [cobrada(1, AJENA), cobrada(2, AJENA)]],
+    ['sin pedido ni checkout', [cobrada(1, { checkoutId: null }), cobrada(2, { checkoutId: null })]],
+  ])('no marca: %s', async (_t, abiertas) => {
+    const m = montar({ abiertas })
+    const r = await m.correr()
+    expect(m.log.error).not.toHaveBeenCalled()
+    expect(r.cobros).toMatchObject({ doblesCobros: 0, revisionHumana: 0 })
+  })
+
+  it('una ajena y una propia → marca, y la ajena va señalada', () => {
+    const grupos = gruposConDobleCobro([cobrada(1), cobrada(2, AJENA)], APP_ID)
+    expect(grupos).toHaveLength(1)
+    expect(grupos[0]!.transacciones).toEqual(
+      expect.arrayContaining([
+        { transactionId: txId(1), importe: 120000, psp: ['551'] },
+        { transactionId: txId(2), importe: 120000, psp: ['552'], ajena: true },
+      ]),
+    )
+  })
+
+  it('con la misma memoria la corrida siguiente baja a warn repetido', async () => {
+    const memoria = nuevaMemoriaConciliacion()
+    const abiertas = [cobrada(1), cobrada(2)]
+    await montar({ abiertas, memoria }).correr()
+    const segunda = montar({ abiertas, memoria })
+    const r = await segunda.correr()
+    expect(segunda.log.error).not.toHaveBeenCalled()
+    expect(segunda.log.warn).toHaveBeenCalledWith(expect.objectContaining({ revisionHumana: true, repetido: true }), avisoDoble)
+    expect(r.cobros).toMatchObject({ doblesCobros: 1 })
+  })
+
+  it('tras reembolsar una, la clave se poda de la memoria', async () => {
+    const memoria = nuevaMemoriaConciliacion()
+    await montar({ abiertas: [cobrada(1), cobrada(2)], memoria }).correr()
+    expect([...memoria.keys()].filter((k) => k.startsWith('doble:'))).toHaveLength(1)
+    await montar({ abiertas: [cobrada(1), cobrada(2, { chargedAmount: 0 })], memoria }).correr()
+    expect([...memoria.keys()].filter((k) => k.startsWith('doble:'))).toHaveLength(0)
   })
 })
 

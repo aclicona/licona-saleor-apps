@@ -39,12 +39,21 @@ describe('listarTransaccionesAbiertas (CHARGE_ACTION_REQUIRED)', () => {
         createdBy: { __typename: 'App', id: APP_ID },
         chargedAmount: 0,
         refundPendingAmount: 0,
+        checkoutId: null,
+        orderId: null,
         events: [{ type: 'CHARGE_ACTION_REQUIRED', pspReference: 'pref-1', createdAt: '2026-12-03T10:00:00+00:00', amount: 120000, currency: 'COP', createdBy: { __typename: 'App', id: APP_ID } }],
       },
     ])
     const { query, variables } = peticion(fetchFn)
     expect(query).toMatch(/type: \{ eq: CHARGE_ACTION_REQUIRED \}/)
     expect(variables).toEqual({ desde: '2026-11-26T12:00:00.000Z', after: null })
+  })
+
+  it('B-3071: pide y mapea el checkout y el pedido de cada transacción (nulos si no vienen)', async () => {
+    const { saleor, fetchFn } = cliente(pagina([nodo('t1', { checkout: { id: 'co-1' }, order: null }), nodo('t2', { checkout: null, order: { id: 'or-1' } })]))
+    const r = await saleor.listarTransaccionesAbiertas({ desde: new Date() })
+    expect(r.transacciones.map((t) => [t.checkoutId, t.orderId])).toEqual([['co-1', null], [null, 'or-1']])
+    expect(peticion(fetchFn).query).toMatch(/checkout \{ id \}\s+order \{ id \}/)
   })
 
   it('pagina con el cursor y avisa al llegar al tope de páginas', async () => {

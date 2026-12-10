@@ -297,8 +297,9 @@ entra una segunda fase, para no dejar dos preferencias pagables a la vez (dos pe
 
 - `[NV]` Que vencer por `PUT` impida pagos nuevos. Si no lo impide, siguen pudiendo quedar dos preferencias pagables y
   `transaction-process` solo detecta el doble cobro dentro de una misma transacción.
-- Un pago en vuelo que Mercado Pago registre después de la segunda búsqueda queda sin cruzar (la conciliación lo hace
-  visible en su transacción).
+- Un pago en vuelo que Mercado Pago registre después de la segunda búsqueda no lo ve la guardia. La conciliación lo
+  hace visible en su transacción y, si ese carrito o pedido queda con dos transacciones cobradas, lo marca para
+  revisión humana (ver «Dos transacciones cobradas», B-3071).
 - Reiniciar la MISMA transacción crea otra preferencia sin vencer la suya (la actual no es candidata).
 - La fase 1 consulta como mucho 5 candidatas y la fase 2 vence como mucho 5 preferencias; no se vencen las de más de
   35 min (se dan por vencidas por edad). Si la búsqueda de Mercado Pago tarda en indexar un pago, no lo ve.
@@ -311,6 +312,10 @@ entra una segunda fase, para no dejar dos preferencias pagables a la vez (dos pe
 | `PUT` con `expiration_date_to` = ahora − 60 s sobre una preferencia vigente e intentar pagarla (checkout nuevo y ya abierto) | No admite el pago |
 | `PUT` sobre una preferencia ya vencida | 2xx, o 4xx con un `GET` cuyo `expiration_date_to` ya pasó |
 | Repetir la misma `X-Idempotency-Key` con otro `expiration_date_to` | No falla de forma que bloquee el reintento del comprador |
+
+Además, antes de encender: tener el vigilante de «revisión humana» para app-mercadopago (el de
+`scripts/railway-seguro/revision_humana_wompi.py` solo lee los logs de app-wompi; sin él, el aviso de doble cobro y
+los demás nadie los lee).
 
 ### `TRANSACTION_PROCESS_SESSION`
 
@@ -530,7 +535,21 @@ crear la preferencia con el intervalo por defecto (15 min; con otro intervalo, 6
 si hay más de 20 candidatas vencidas por corrida (turnos) o MP/Saleor fallan en esa corrida. Mientras tanto el pedido
 sigue sin cobrar en Saleor aunque el dinero ya esté en Mercado Pago. Es el cierre que el ruling de Fable dejó a la conciliación:
 `rejected` no es final mientras la preferencia viva. El paso 1 también hace visible en Saleor un segundo pago aprobado
-de otra transacción del mismo checkout (los «riesgos conocidos» de la guardia): queda como cobro reembolsable.
+de otra transacción del mismo checkout (los «riesgos conocidos» de la guardia): queda como cobro reembolsable y, si la
+otra también está cobrada, la corrida siguiente lo marca (abajo).
+
+**Dos transacciones cobradas (B-3071).** Sobre el listado del paso 1, antes de consultar nada: las transacciones con
+`chargedAmount` > 0 y algún `CHARGE_SUCCESS` se agrupan por pedido (`order.id`) o, si no hay, por carrito
+(`checkout.id`); sin ninguno se ignoran. Dos o más en un grupo, al menos una de esta App (las de otra van con
+`ajena: true`) → un `log.error` con «Revisión humana», ids, referencias e importes (ningún dato del pagador). No
+reporta a Saleor, no llama a Mercado Pago ni reembolsa: una persona decide. Repetido en corridas siguientes baja a
+`warn` con `repetido: true`; si una se reembolsa, deja de avisar. Contador: `doblesCobros`. Límites:
+
+- Solo ve transacciones con un `CHARGE_ACTION_REQUIRED` dentro de la ventana de 7 días: un cobro de otra App que nunca
+  lo tuvo, o uno más viejo, no entra.
+- Tope de páginas del listado (5 de 50): lo que quede fuera no se cruza.
+- Solo deja un log: sin vigilante que lo lea no se entera nadie (ver el checklist previo al encendido).
+- Un pago en efectivo pendiente aún no está cobrado: el grupo se marca cuando Saleor tenga su `CHARGE_SUCCESS`.
 
 **Paso 2 — reembolsos pendientes** (`REFUND_REQUEST` sin `REFUND_SUCCESS`/`REFUND_FAILURE` con el mismo psp y
 `refundPendingAmount` > 0). `GET /v1/payments/{pago}/refunds`:

@@ -20,6 +20,10 @@
  * | ídem, preferencia aún vigente | nada |
  * | la búsqueda falla | nada (la próxima corrida reintenta); con más de una página, revisión humana |
  *
+ * Sobre el mismo listado, antes de lo anterior (B-3071): dos o más transacciones cobradas (`chargedAmount` > 0 y
+ * `CHARGE_SUCCESS`) del mismo pedido o carrito, al menos una de ESTA App → solo log de revisión humana (posible doble
+ * cobro). No reporta nada ni consulta Mercado Pago.
+ *
  * «Venció» = primer `CHARGE_ACTION_REQUIRED` (la respuesta de `transaction-initialize`, cuando se creó la preferencia
  * con `expiration_date_to` = ahora + `EXPIRACION_PREFERENCIA_MS`) + `MARGEN_CIERRE_MS`. El margen cubre un pago en
  * curso en el instante del vencimiento. Este es el cierre que el ruling de Fable dejó a la conciliación: `rejected` no
@@ -125,6 +129,8 @@ export interface ResultadoCobros {
   revisionHumana: number
   sinComprobar: number
   errores: number
+  /** Carritos o pedidos con dos o más transacciones cobradas (B-3071). */
+  doblesCobros: number
   /** Saleor falló al listar: no se revisó nada. */
   errorApi: boolean
 }
@@ -246,6 +252,67 @@ function logDeCandidata(deps: DependenciasConciliacion, memoria: MemoriaConcilia
   }
 }
 
+// ─── Doble cobro entre transacciones (B-3071) ───────────────────────────────────────────────────────────────────
+
+export interface GrupoDobleCobro {
+  orderId: string | null
+  checkoutId: string | null
+  /** Ordenadas por id. `psp`: los de sus `CHARGE_SUCCESS`; `ajena`: la creó otra App. */
+  transacciones: Array<{ transactionId: string; importe: number; psp: string[]; ajena?: true }>
+}
+
+const estaCobrada = (t: TransaccionConciliable) => t.chargedAmount > 0 && t.events.some((e) => e.type === 'CHARGE_SUCCESS')
+
+/**
+ * Pedidos o carritos con dos o más transacciones cobradas y al menos una de esta App. Se agrupa por pedido y, si no
+ * lo hay, por carrito; sin ninguno de los dos no se puede afirmar nada. Función pura.
+ */
+export function gruposConDobleCobro(transacciones: readonly TransaccionConciliable[], appId: string): GrupoDobleCobro[] {
+  const porClave = new Map<string, TransaccionConciliable[]>()
+  for (const t of transacciones) {
+    const clave = t.orderId ?? t.checkoutId
+    if (!clave || !estaCobrada(t)) continue
+    porClave.set(clave, [...(porClave.get(clave) ?? []), t])
+  }
+  return [...porClave.values()]
+    .filter((grupo) => grupo.length >= 2 && grupo.some((t) => deLaApp(t, appId)))
+    .map((grupo) => ({
+      orderId: grupo[0]!.orderId ?? null,
+      checkoutId: grupo[0]!.checkoutId ?? null,
+      transacciones: [...grupo]
+        .sort((a, b) => (a.id < b.id ? -1 : 1))
+        .map((t) => ({
+          transactionId: t.id,
+          importe: t.chargedAmount,
+          psp: [...new Set(t.events.flatMap((e) => (e.type === 'CHARGE_SUCCESS' && e.pspReference ? [e.pspReference] : [])))],
+          ...(deLaApp(t, appId) ? {} : { ajena: true as const }),
+        })),
+    }))
+}
+
+/** Solo avisa: no reporta a Saleor ni consulta Mercado Pago; una persona decide si reembolsa. */
+function avisarDoblesCobros(
+  transacciones: readonly TransaccionConciliable[],
+  appId: string,
+  deps: DependenciasConciliacion,
+  memoria: MemoriaConciliacion,
+  r: ResultadoCobros,
+): void {
+  const grupos = gruposConDobleCobro(transacciones, appId).map((grupo) => ({
+    clave: `doble:${grupo.transacciones.map((t) => t.transactionId).join(',')}`,
+    grupo,
+  }))
+  podar(memoria, 'doble:', new Set(grupos.map((g) => g.clave)))
+  for (const { clave, grupo } of grupos) {
+    r.doblesCobros++
+    r.revisionHumana++
+    logDeCandidata(deps, memoria, clave).error(
+      { ...grupo, revisionHumana: true },
+      'Conciliación: dos transacciones cobradas del mismo carrito o pedido; posible doble cobro. Revisión humana',
+    )
+  }
+}
+
 // ─── Paso 1: cobros abiertos ────────────────────────────────────────────────────────────────────────────────────
 
 function esCobroAbierto(t: TransaccionConciliable, appId: string): boolean {
@@ -363,7 +430,7 @@ async function conciliarCobro(t: TransaccionConciliable, deps: DependenciasConci
 }
 
 async function conciliarCobros(deps: DependenciasConciliacion, desde: Date): Promise<ResultadoCobros> {
-  const r: ResultadoCobros = { candidatas: 0, recuperadas: 0, cerradas: 0, yaReportadas: 0, vigentes: 0, enCurso: 0, revisionHumana: 0, sinComprobar: 0, errores: 0, errorApi: false }
+  const r: ResultadoCobros = { candidatas: 0, recuperadas: 0, cerradas: 0, yaReportadas: 0, vigentes: 0, enCurso: 0, revisionHumana: 0, sinComprobar: 0, errores: 0, doblesCobros: 0, errorApi: false }
   const { log } = deps
   const listado = await listarSeguro(
     () =>
@@ -383,6 +450,8 @@ async function conciliarCobros(deps: DependenciasConciliacion, desde: Date): Pro
     if (listado.transacciones.length > 0) log.warn({ paso: 'cobros' }, 'Conciliación: Saleor no devolvió el id de esta App; no se toca nada')
     return r
   }
+  const memoria = deps.memoria ?? nuevaMemoriaConciliacion()
+  avisarDoblesCobros(listado.transacciones, appId, deps, memoria, r)
   const abiertas = listado.transacciones.filter((t) => esCobroAbierto(t, appId))
   // M3: la preferencia aún vigente (inicio + vigencia + margen) no se consulta: no se cerraría y gastaría turno. Un
   // aprobado sin notificar se recupera en la primera corrida tras el vencimiento.
@@ -395,7 +464,6 @@ async function conciliarCobros(deps: DependenciasConciliacion, desde: Date): Pro
   if (vencidas.length > MAX_POR_CORRIDA) {
     log.warn({ paso: 'cobros', pendientes: vencidas.length - MAX_POR_CORRIDA }, 'Conciliación: más candidatas que el tope por corrida; el resto queda para la siguiente')
   }
-  const memoria = deps.memoria ?? nuevaMemoriaConciliacion()
   const clave = (t: TransaccionConciliable) => `cobro:${t.id}`
   podar(memoria, 'cobro:', new Set(vencidas.map(clave)))
   for (const t of priorizar(vencidas, clave, inicioPreferencia, memoria).slice(0, MAX_POR_CORRIDA)) {

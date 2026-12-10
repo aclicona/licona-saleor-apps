@@ -144,6 +144,9 @@ export interface TransaccionConciliable {
   createdBy: AutorSaleor
   chargedAmount: number
   refundPendingAmount: number
+  /** Carrito y pedido de la transacción (B-3071); solo los pide el listado de cobros abiertos. */
+  checkoutId?: string | null
+  orderId?: string | null
   events: EventoConFecha[]
 }
 
@@ -184,6 +187,8 @@ export const QUERY_TRANSACCIONES_ABIERTAS = `query TransaccionesAbiertasMercadoP
           createdBy { __typename ... on App { id } }
           chargedAmount { amount }
           refundPendingAmount { amount }
+          checkout { id }
+          order { id }
           events { type pspReference createdAt amount { amount currency } createdBy { __typename ... on App { id } } }
         }
       }
@@ -269,6 +274,8 @@ function aTransaccion(node: unknown): TransaccionConciliable {
     createdBy: aAutor(prop(node, 'createdBy')),
     chargedAmount: Number(prop(prop(node, 'chargedAmount'), 'amount')),
     refundPendingAmount: Number(prop(prop(node, 'refundPendingAmount'), 'amount')),
+    checkoutId: texto(prop(prop(node, 'checkout'), 'id')),
+    orderId: texto(prop(prop(node, 'order'), 'id')),
     events: eventos.map(aEvento),
   }
 }
