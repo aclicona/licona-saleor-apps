@@ -39,7 +39,12 @@ const CUERPO_COMPLETO = {
   idempotencyKey: '0b6f6f3c-6c2a-4a8e-9a3e-1f2e3d4c5b6a',
 }
 
-async function respuestaAlMs(ruta: string, firmaMs: number, body: unknown = { action: { amount: 3000 } }): Promise<number> {
+async function respuestaAlMs(
+  ruta: string,
+  firmaMs: number,
+  body: unknown = { action: { amount: 3000 } },
+  handlers: typeof manejadores = manejadores,
+): Promise<number> {
   vi.mocked(verifySaleorWebhook).mockImplementation(() => new Promise<void>((res) => setTimeout(res, firmaMs)) as never)
   const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), child: vi.fn() }
   log.child.mockReturnValue(log)
@@ -53,7 +58,7 @@ async function respuestaAlMs(ruta: string, firmaMs: number, body: unknown = { ac
       return reply
     },
   }
-  const promesa = manejadores[ruta](req, reply as unknown as FastifyReply)
+  const promesa = handlers[ruta](req, reply as unknown as FastifyReply)
   await vi.runAllTimersAsync()
   await promesa
   return alMs
@@ -119,6 +124,30 @@ describe('contrato «los webhooks síncronos responden dentro del plazo» (B-108
         expect(alMs).toBeGreaterThan(firmaMs + 1_000)
       })
     }
+  }
+
+  // B-3070: la guardia encuentra una preferencia anterior sin pagos, y vencerla (PUT) se queda colgado.
+  for (const firmaMs of [0, 5_000]) {
+    it(`transaction-initialize [firma ${firmaMs} ms, PUT de vencer colgado] -> responde dentro del plazo`, async () => {
+      const fetchFn = vi.fn((url: string, init: RequestInit) =>
+        init.method === 'GET' ? Promise.resolve(new Response('{"results":[]}')) : fetchColgado(url, init),
+      )
+      const handlers = manejadoresSincronos(
+        { activa: true, mercadopago: { accessToken: 'a', webhookSecret: 'b', publicKey: 'c', appUrl: 'https://mp.example.test', storefrontUrl: 'https://tienda.example.test' } },
+        { fetchFn },
+      )
+      const previa = {
+        id: Buffer.from('TransactionItem:00000000-0000-4000-8000-000000000002').toString('base64'),
+        pspReference: 'pref-1',
+        createdAt: new Date(Date.now() - 2 * 60_000).toISOString(),
+        createdBy: null,
+        events: [],
+      }
+      const cuerpo = { ...CUERPO_COMPLETO, sourceObject: { ...CUERPO_COMPLETO.sourceObject, transactions: [previa] } }
+      const alMs = await respuestaAlMs('/api/webhooks/transaction-initialize-session', firmaMs, cuerpo, handlers)
+      expect(alMs).toBeLessThanOrEqual(PLAZO_WEBHOOK_SINCRONO_MS)
+      expect(fetchFn.mock.calls.map((c) => c[1].method)).toEqual(['GET', 'PUT'])
+    })
   }
 
   for (const { ruta } of sincronos) {

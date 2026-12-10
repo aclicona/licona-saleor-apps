@@ -1,6 +1,7 @@
 import type { ConfigPagos } from '../config.js'
 import { comprobarSegundoCobro } from '../lib/guardia-segundo-cobro.js'
 import { ImporteInvalido, MONEDA_COP, pesosCopDesdeSaleor } from '../lib/money.js'
+import { EXPIRACION_PREFERENCIA_MS } from '../lib/preferencia.js'
 import { referenciaParaMercadoPago } from '../lib/referencia.js'
 import {
   MENSAJE_IMPORTE_INVALIDO,
@@ -17,8 +18,7 @@ import type { ClienteMercadoPago } from '../mercadopago/tipos.js'
 import { crearManejadorApagado, type Manejador } from './manejador-apagado.js'
 import { crearManejadorFirmado, type ContextoFirmado } from './manejador-firmado.js'
 
-/** Vigencia de la preferencia de Checkout Pro (ruling de Fable: ~30 min). */
-export const EXPIRACION_PREFERENCIA_MS = 30 * 60_000
+export { EXPIRACION_PREFERENCIA_MS }
 /** Ruta de las notificaciones de Mercado Pago (la registra la parte 4, B-2821). */
 export const RUTA_NOTIFICACIONES = '/api/webhooks/mercadopago-incoming'
 const TITULO = 'Pago en Licona'

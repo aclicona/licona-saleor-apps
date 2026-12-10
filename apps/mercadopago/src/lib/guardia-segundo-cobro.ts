@@ -15,14 +15,20 @@
  *   sin consultar nada, con tope de edad `TTL_AJENA_MS` (5 min, B-3061; `TTL_BLOQUEO_MS` es solo de las propias).
  * - Sin tope de edad para las candidatas con preferencia (H-1): un pago en efectivo queda `pending` días.
  * - Ventana de carrera como wompi (M-1): una candidata sin pagos de menos de 30 s y anterior a la mía bloquea.
- *   Pasada la ventana, una preferencia vigente sin pagos NO bloquea (riesgo en `docs/mercadopago-estados.md`).
+ * - Fase 2 (B-3070), solo si la fase 1 decide proceder: una preferencia anterior aún vigente y sin intento vivo (sin
+ *   pagos, o solo `rejected`/`cancelled`) se VENCE (`PUT`) y se vuelve a buscar sus pagos antes de crear la nueva, para
+ *   no dejar dos preferencias pagables. Si no se puede asegurar, bloquea con «reintente». La transacción anterior no
+ *   se cierra en Saleor. Riesgos en `docs/mercadopago-estados.md`.
  *
  * Contrato: NUNCA lanza. Sin datos del checkout deja pasar (fail-open, como wompi cuando Saleor no responde); si
  * Mercado Pago no contesta sobre una candidata, bloquea con «reintente».
  */
 
+import { createHash } from 'node:crypto'
+import { EXPIRACION_PREFERENCIA_MS, HOLGURA_RELOJ_MS, PSP_PREFERENCIA } from './preferencia.js'
 import { referenciaParaMercadoPago } from './referencia.js'
 import { esReferenciaFallida } from './referencia-fallida.js'
+import { MercadoPagoHttpError } from '../mercadopago/error.js'
 import type { ClienteMercadoPago } from '../mercadopago/tipos.js'
 
 /** Mensajes fijos hacia Saleor: el texto de un error va solo al log. */
@@ -43,6 +49,13 @@ export const VENTANA_CARRERA_MS = 30_000
 export const MAX_CANDIDATAS = 5
 /** Tope de toda la fase de consultas (en paralelo): deja plazo para crear la preferencia. */
 const TIMEOUT_FASE_MS = 4_000
+/** Tope de toda la fase 2: vencer, releer la preferencia si el PUT se rechaza y volver a buscar pagos (B-3070). */
+const TIMEOUT_VENCER_MS = 3_000
+/** Plazo que debe quedar tras la fase 2 para crear la preferencia nueva. */
+const MARGEN_CREAR_MS = 4_000
+/** Una candidata más vieja ya tiene la preferencia vencida: no hay nada que vencer. */
+const EDAD_MAXIMA_VENCIBLE_MS = EXPIRACION_PREFERENCIA_MS + HOLGURA_RELOJ_MS
+const SIN_INTENTO_VIVO: ReadonlySet<string> = new Set(['rejected', 'cancelled'])
 export const ESTADOS_QUE_BLOQUEAN: readonly string[] = ['approved', 'authorized', 'pending', 'in_process', 'in_mediation']
 const BLOQUEAN: ReadonlySet<string> = new Set(ESTADOS_QUE_BLOQUEAN)
 const PREFIJO_CHECKOUT = 'Checkout:'
@@ -191,7 +204,7 @@ export interface ParametrosGuardia {
   /** `recipient.id` del payload: el id de esta App en Saleor. */
   appId: unknown
   transactionId: string
-  mercadopago: Pick<ClienteMercadoPago, 'buscarPagosPorReferencia'>
+  mercadopago: Pick<ClienteMercadoPago, 'buscarPagosPorReferencia' | 'vencerPreferencia' | 'obtenerPreferencia'>
   /** Plazo global del webhook. */
   signal: AbortSignal
   restanteMs: () => number
@@ -212,6 +225,94 @@ async function consultar(candidata: Transaccion, p: ParametrosGuardia, signal: A
     )
     return { tipo: 'fallo' }
   }
+}
+
+/** Ids de preferencia que dejó la transacción: su `pspReference` y los de sus eventos. */
+function idsDePreferencia(t: Transaccion): string[] {
+  return [t.pspReference, ...t.events.map((e) => e.pspReference)].filter(
+    (psp): psp is string => typeof psp === 'string' && PSP_PREFERENCIA.test(psp) && !esReferenciaFallida(psp),
+  )
+}
+
+interface PorVencer {
+  candidata: Transaccion
+  preferencias: string[]
+}
+
+/** Candidatas consultadas OK, sin intento vivo y con preferencia aún vigente; como mucho `MAX_CANDIDATAS` ids. */
+function seleccionarPorVencer(consultadas: ReadonlyArray<{ candidata: Transaccion; consulta: Consulta }>, ahora: Date): PorVencer[] {
+  const vistos = new Set<string>()
+  return consultadas.flatMap(({ candidata, consulta }) => {
+    if (consulta.tipo !== 'mercadopago' || !consulta.estados.every((e) => SIN_INTENTO_VIVO.has(e))) return []
+    if (ahora.getTime() - Date.parse(candidata.createdAt) >= EDAD_MAXIMA_VENCIBLE_MS) return []
+    const preferencias = [...new Set(idsDePreferencia(candidata))]
+      .filter((id) => !vistos.has(id))
+      .slice(0, MAX_CANDIDATAS - vistos.size)
+    preferencias.forEach((id) => vistos.add(id))
+    return preferencias.length > 0 ? [{ candidata, preferencias }] : []
+  })
+}
+
+const resumen = (valor: string) => createHash('sha256').update(valor).digest('hex').slice(0, 32)
+
+/** El id de preferencia entra en el primer resumen: dos preferencias de una transacción no comparten clave. */
+function claveVencer(anteriorId: string, preferencia: string, miId: string): string {
+  return `vencer-guardia-${resumen(`${anteriorId}:${preferencia}`)}-${resumen(miId)}`
+}
+
+/** Tras un PUT rechazado: ¿Mercado Pago dice que la preferencia ya venció? Cualquier duda es «no». */
+async function yaVencida(preferencia: string, p: ParametrosGuardia, ahora: Date, signal: AbortSignal): Promise<boolean> {
+  try {
+    const { expiration_date_to: hasta } = await p.mercadopago.obtenerPreferencia(preferencia, signal)
+    return typeof hasta === 'string' && Date.parse(hasta) < ahora.getTime()
+  } catch (err) {
+    p.log.error({ err, preferencia }, 'Guardia de segundo cobro: no se pudo releer la preferencia anterior')
+    return false
+  }
+}
+
+/** `true` solo si consta que la preferencia quedó vencida. */
+async function vencer(v: PorVencer, preferencia: string, p: ParametrosGuardia, ahora: Date, signal: AbortSignal): Promise<boolean> {
+  const campos = { transaccionPrevia: v.candidata.id, preferencia }
+  try {
+    const claveIdempotencia = claveVencer(v.candidata.id, preferencia, p.transactionId)
+    await p.mercadopago.vencerPreferencia(preferencia, { venceEn: ahora, claveIdempotencia }, signal)
+    return true
+  } catch (err) {
+    if (err instanceof MercadoPagoHttpError && err.status >= 400 && err.status < 500) {
+      if (await yaVencida(preferencia, p, ahora, signal)) return true
+      p.log.error({ ...campos, err, revisionHumana: true }, 'Guardia de segundo cobro: Mercado Pago no deja vencer la preferencia anterior')
+      return false
+    }
+    p.log.error({ ...campos, err, restanteMs: p.restanteMs() }, 'Guardia de segundo cobro: no se pudo vencer la preferencia anterior')
+    return false
+  }
+}
+
+/** Vence las preferencias de una candidata y vuelve a buscar: pudo pagarse entre la fase 1 y el PUT. */
+async function vencerYReconsultar(v: PorVencer, p: ParametrosGuardia, ahora: Date, signal: AbortSignal): Promise<Consulta> {
+  const vencidas = await Promise.all(v.preferencias.map((id) => vencer(v, id, p, ahora, signal)))
+  return vencidas.every(Boolean) ? consultar(v.candidata, p, signal) : { tipo: 'fallo' }
+}
+
+/** Fase 2 (B-3070): solo se llama cuando la fase 1 decidió proceder. */
+async function vencerAnteriores(porVencer: PorVencer[], p: ParametrosGuardia, ahora: Date): Promise<ResultadoGuardia> {
+  const signal = AbortSignal.any([p.signal, AbortSignal.timeout(TIMEOUT_VENCER_MS)])
+  const consultas = await Promise.all(porVencer.map((v) => vencerYReconsultar(v, p, ahora, signal)))
+  const viva = consultas.some((c) => c.tipo === 'mercadopago' && c.estados.some((e) => BLOQUEAN.has(e)))
+  const sinComprobar = consultas.some((c) => c.tipo === 'fallo') || p.restanteMs() < MARGEN_CREAR_MS
+  const decision = viva ? 'en_curso' : sinComprobar ? 'sin_comprobar' : 'proceder'
+  const campos = {
+    decision,
+    vencidas: porVencer.map((v) => ({ id: v.candidata.id, preferencias: v.preferencias })),
+    restanteMs: p.restanteMs(),
+  }
+  if (decision === 'proceder') {
+    p.log.info(campos, 'Guardia de segundo cobro: preferencias anteriores vencidas')
+    return { bloquear: false }
+  }
+  p.log.warn(campos, 'Guardia de segundo cobro: no se crea otra preferencia')
+  return { bloquear: true, message: decision === 'en_curso' ? MENSAJE_PAGO_EN_CURSO : MENSAJE_SIN_COMPROBAR }
 }
 
 /** Las transacciones del checkout del payload, o `undefined` si no hay checkout (no aplica) o no vino la lista. */
@@ -280,7 +381,8 @@ export async function comprobarSegundoCobro(p: ParametrosGuardia): Promise<Resul
   }
   if (decision === 'proceder') {
     p.log.info(campos, 'Guardia de segundo cobro: sin otro pago vivo')
-    return { bloquear: false }
+    const porVencer = seleccionarPorVencer(consultadas, ahora)
+    return porVencer.length > 0 ? vencerAnteriores(porVencer, p, ahora) : { bloquear: false }
   }
   p.log.warn(campos, 'Guardia de segundo cobro: no se crea otra preferencia')
   return { bloquear: true, message: decision === 'en_curso' ? MENSAJE_PAGO_EN_CURSO : MENSAJE_SIN_COMPROBAR }

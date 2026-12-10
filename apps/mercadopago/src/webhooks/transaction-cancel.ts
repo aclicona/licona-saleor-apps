@@ -1,5 +1,6 @@
 import type { ConfigPagos } from '../config.js'
 import { claveDeSaleor } from '../lib/clave-idempotencia.js'
+import { EXPIRACION_PREFERENCIA_MS, HOLGURA_RELOJ_MS, PSP_PREFERENCIA } from '../lib/preferencia.js'
 import { referenciaParaMercadoPago } from '../lib/referencia.js'
 import { referenciaFallida } from '../lib/referencia-fallida.js'
 import {
@@ -13,18 +14,13 @@ import {
 import { MercadoPagoHttpError, MercadoPagoSinRespuesta } from '../mercadopago/error.js'
 import { estadoParaLog } from '../mercadopago/estados.js'
 import type { ClienteMercadoPago, PagoMercadoPago } from '../mercadopago/tipos.js'
-import { EXPIRACION_PREFERENCIA_MS } from './transaction-initialize.js'
 import { crearManejadorApagado, type Manejador } from './manejador-apagado.js'
 import { crearManejadorFirmado, type ContextoFirmado } from './manejador-firmado.js'
 
 /** Únicos estados que se anulan (ruling de Fable sobre la contradicción de la doc; `docs/mercadopago-estados.md`). */
 const ANULABLES: ReadonlySet<string> = new Set(['pending', 'in_process'])
 
-/** `pspReference` con forma de id de preferencia (no un id numérico de pago): `<collector>-<uuid>` en la práctica. */
-const PSP_PREFERENCIA = /^(?!\d+$)[A-Za-z0-9_-]{1,128}$/
-
-/** Holgura de reloj entre Mercado Pago (`date_created`) y este proceso antes de dar la preferencia por vencida. */
-export const HOLGURA_RELOJ_MS = 5 * 60_000
+export { HOLGURA_RELOJ_MS }
 
 export interface DependenciasAnulacion {
   mercadopago: Pick<ClienteMercadoPago, 'buscarPagosPorReferencia' | 'cancelar' | 'vencerPreferencia'>

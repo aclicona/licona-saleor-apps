@@ -275,11 +275,38 @@ un pago de Mercado Pago (efectivo `pending`, o una preferencia aún pagable) a l
 transacción (el tope de Wompi para otra App): el rechazo llega como `CHARGE_ACTION_REQUIRED` («puede reintentar»), no como fallo
 final. Este caso entra en la prueba real previa a encender Mercado Pago.
 
-**Riesgo conocido:** pasados esos 30 s, una candidata con la preferencia aún vigente y **sin pagos** no bloquea, así
-que el comprador puede tener dos preferencias pagables a la vez (dos pestañas). Si paga ambas hay doble cobro;
-`transaction-process` lo detecta dentro de una misma transacción (varios `approved` → revisión humana en el log),
-pero no entre dos. La conciliación de la parte 5 debe mirarlo. Con más de 5 candidatas con preferencia, las más
-antiguas no se consultan.
+**Vencer la preferencia anterior (B-3070).** La fase de consultas decide igual que antes; solo si decide proceder
+entra una segunda fase, para no dejar dos preferencias pagables a la vez (dos pestañas):
+
+- Se vencen las preferencias de las candidatas consultadas bien, sin pagos o solo con `rejected`/`cancelled`, creadas
+  hace menos de 35 min (vigencia + `HOLGURA_RELOJ_MS`). Los ids salen del `pspReference` de la transacción y de sus
+  eventos con forma de preferencia (ni sintéticos ni numéricos), sin repetir y como mucho 5.
+- Por cada una: `PUT /checkout/preferences/{id}` con `expiration_date_to` = ahora (`X-Idempotency-Key`:
+  `vencer-guardia-<hash de la anterior y la preferencia>-<hash de la actual>`) y después se repite la búsqueda de pagos.
+  Un pago que bloquee → «Ya hay un pago en curso para este carrito».
+- Si el PUT da 4xx se relee la preferencia: solo se acepta si su `expiration_date_to` ya pasó; si no, «reintente» y
+  `revisionHumana`. Cualquier otro fallo (red, 5xx, plazo, relectura ilegible, segunda búsqueda caída) → «reintente».
+- Tope de 3 s para toda la fase; si al terminar quedan menos de 4 s del plazo para crear, «reintente».
+- La transacción anterior **no se cierra en Saleor**.
+
+**Riesgos conocidos:**
+
+- `[NV]` Que vencer por `PUT` impida pagos nuevos. Si no lo impide, siguen pudiendo quedar dos preferencias pagables y
+  `transaction-process` solo detecta el doble cobro dentro de una misma transacción.
+- Un pago en vuelo que Mercado Pago registre después de la segunda búsqueda queda sin cruzar (la conciliación lo hace
+  visible en su transacción).
+- Reiniciar la MISMA transacción crea otra preferencia sin vencer la suya (la actual no es candidata).
+- No se vencen ni consultan las candidatas o preferencias que pasen de 5, ni se vencen las de más de 35 min (se dan
+  por vencidas por edad). Si la búsqueda de Mercado Pago tarda en indexar un pago, no lo ve.
+- Entre pasarelas no cambia nada (arriba).
+
+**Checklist previo al encendido (sandbox):**
+
+| Prueba | Qué se espera |
+|---|---|
+| `PUT` con `expiration_date_to` = ahora sobre una preferencia vigente e intentar pagarla (checkout nuevo y ya abierto) | No admite el pago |
+| `PUT` sobre una preferencia ya vencida | 2xx, o 4xx con un `GET` cuyo `expiration_date_to` ya pasó |
+| Repetir la misma `X-Idempotency-Key` con otro `expiration_date_to` | No falla de forma que bloquee el reintento del comprador |
 
 ### `TRANSACTION_PROCESS_SESSION`
 
@@ -499,7 +526,7 @@ crear la preferencia con el intervalo por defecto (15 min; con otro intervalo, 6
 si hay más de 20 candidatas vencidas por corrida (turnos) o MP/Saleor fallan en esa corrida. Mientras tanto el pedido
 sigue sin cobrar en Saleor aunque el dinero ya esté en Mercado Pago. Es el cierre que el ruling de Fable dejó a la conciliación:
 `rejected` no es final mientras la preferencia viva. El paso 1 también hace visible en Saleor un segundo pago aprobado
-de otra transacción del mismo checkout (el «riesgo conocido» de la guardia): queda como cobro reembolsable.
+de otra transacción del mismo checkout (los «riesgos conocidos» de la guardia): queda como cobro reembolsable.
 
 **Paso 2 — reembolsos pendientes** (`REFUND_REQUEST` sin `REFUND_SUCCESS`/`REFUND_FAILURE` con el mismo psp y
 `refundPendingAmount` > 0). `GET /v1/payments/{pago}/refunds`:

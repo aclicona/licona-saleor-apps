@@ -227,8 +227,10 @@ export class MercadoPagoClient {
 
   /**
    * Vence una preferencia (parte 5, B-2822, M1): `PUT /checkout/preferences/{id}` con `expires: true` y
-   * `expiration_date_to` = `venceEn`, un instante ya pasado (B-2846: la anulación pasa el `date_created` del primer pago,
-   * estable entre reintentos de la misma clave, o `ahora` si no lo hay) (REF`update-preference/put.md`, consultado el 2026-12-03: ambos campos documentados;
+   * `expiration_date_to` = `venceEn`, un instante ya pasado. Dos usos: la anulación (B-2846: pasa el `date_created` del
+   * primer pago, estable entre reintentos de la misma clave, o `ahora` si no lo hay) y la guardia de segundo cobro
+   * (B-3070: pasa `ahora` antes de crear otra preferencia, así que un reintento del webhook repite la clave con otro
+   * `venceEn`) (REF`update-preference/put.md`, consultado el 2026-12-03: ambos campos documentados;
    * solo se documentan errores 400). **[NV]** que una preferencia vencida así deje de admitir pagos nuevos (la doc no
    * lo dice) y que MP respete `X-Idempotency-Key` aquí (no figura en esa página; se envía igual, es inocuo).
    */

@@ -47,7 +47,11 @@ function parametros(transacciones: unknown, buscar: ParametrosGuardia['mercadopa
     sourceObject: { __typename: 'Checkout', id: CHECKOUT, transactions: transacciones },
     appId: APP,
     transactionId: MIA,
-    mercadopago: { buscarPagosPorReferencia: buscar },
+    mercadopago: {
+      buscarPagosPorReferencia: buscar,
+      vencerPreferencia: vi.fn().mockResolvedValue({}),
+      obtenerPreferencia: vi.fn().mockRejectedValue(new MercadoPagoSinRespuesta('no esperado', false)),
+    },
     signal: new AbortController().signal,
     restanteMs: () => 10_000,
     log,
@@ -149,7 +153,8 @@ describe('guardia de segundo cobro de Mercado Pago (B-2820)', () => {
       const transacciones = Array.from({ length: MAX_CANDIDATAS + 3 }, (_v, i) => tx({ n: i + 2, min: i + 1 }))
       const { p } = parametros(transacciones, buscar)
       await comprobarSegundoCobro(p)
-      expect(buscar).toHaveBeenCalledTimes(MAX_CANDIDATAS)
+      // La búsqueda se repite para la candidata cuya preferencia se vence (B-3070): se cuentan referencias distintas.
+      expect(new Set(buscar.mock.calls.map((c) => c[0])).size).toBe(MAX_CANDIDATAS)
       expect(buscar.mock.calls.map((c) => c[0])).toContain(referenciaParaMercadoPago(idTx(2)))
       expect(buscar.mock.calls.map((c) => c[0])).not.toContain(referenciaParaMercadoPago(idTx(MAX_CANDIDATAS + 4)))
     })
@@ -346,7 +351,8 @@ describe('transacción viva de otra App del mismo checkout (B-3060)', () => {
     const buscar = vi.fn().mockResolvedValue([pago('rejected')])
     const { p } = parametros([ajena()], buscar, { appId: undefined })
     await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: false })
-    expect(buscar).toHaveBeenCalledTimes(1)
+    // Consulta y, tras vencer su preferencia (B-3070), segunda búsqueda.
+    expect(buscar).toHaveBeenCalledTimes(2)
   })
 
   it('manda sobre una propia cuya consulta fallaría: en_curso sin consultar', async () => {
@@ -413,5 +419,198 @@ describe('la transacción que llega a iniciar es de otra App (B-3068)', () => {
     await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: true, message: MENSAJE_PAGO_EN_CURSO })
     expect(buscar).toHaveBeenCalledTimes(1)
     expect(ajenaViva(original, OTRA_APP, AHORA)).toBe(true)
+  })
+})
+
+describe('vencer la preferencia anterior antes de crear otra (B-3070)', () => {
+  const VENCIDA = '2026-12-03T06:59:00.000-05:00' // 11:59Z, un minuto antes de AHORA
+  const VIGENTE = '2026-12-03T07:20:00.000-05:00'
+
+  // `any` solo en el doble: cada caso resuelve o rechaza con formas distintas.
+  type Doble = ReturnType<typeof vi.fn<any[], any>>
+
+  function escenario(
+    transacciones: unknown,
+    {
+      buscar = vi.fn().mockResolvedValue([]),
+      vencer = vi.fn().mockResolvedValue({}),
+      obtener = vi.fn().mockRejectedValue(new MercadoPagoSinRespuesta('x', false)),
+      extra = {},
+    }: {
+      buscar?: Doble
+      vencer?: Doble
+      obtener?: Doble
+      extra?: Partial<ParametrosGuardia>
+    } = {},
+  ) {
+    const mercadopago = { buscarPagosPorReferencia: buscar, vencerPreferencia: vencer, obtenerPreferencia: obtener }
+    const { p, log } = parametros(transacciones, buscar, { mercadopago, ...extra } as Partial<ParametrosGuardia>)
+    return { p, log, buscar, vencer, obtener }
+  }
+  const previa = (extra: Partial<TxOpc> = {}) => tx({ n: 2, min: 2, ...extra })
+  const sinComprobar = { bloquear: true, message: MENSAJE_SIN_COMPROBAR }
+  const enCurso = { bloquear: true, message: MENSAJE_PAGO_EN_CURSO }
+
+  it('previa de 2 min con preferencia sin pagos: la vence (PUT), vuelve a buscar y procede', async () => {
+    const { p, buscar, vencer, obtener } = escenario([previa()])
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: false })
+    expect(vencer).toHaveBeenCalledTimes(1)
+    expect(vencer.mock.calls[0]![0]).toBe('pref-1')
+    expect(vencer.mock.calls[0]![1]).toMatchObject({ venceEn: AHORA })
+    expect(vencer.mock.calls[0]![2]).toBeInstanceOf(AbortSignal)
+    expect(buscar).toHaveBeenCalledTimes(2)
+    expect(buscar.mock.calls[1]![0]).toBe(referenciaParaMercadoPago(idTx(2)))
+    expect(buscar.mock.invocationCallOrder[1]!).toBeGreaterThan(vencer.mock.invocationCallOrder[0]!)
+    expect(obtener).not.toHaveBeenCalled()
+  })
+
+  it.each(ESTADOS_QUE_BLOQUEAN)('la 2ª búsqueda trae un pago %s → bloquea «pago en curso»', async (estado) => {
+    const buscar = vi.fn().mockResolvedValueOnce([]).mockResolvedValue([pago(estado)])
+    const { p } = escenario([previa()], { buscar })
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual(enCurso)
+  })
+
+  it('la 2ª búsqueda falla → sin comprobar', async () => {
+    const buscar = vi.fn().mockResolvedValueOnce([]).mockRejectedValue(new MercadoPagoSinRespuesta('x', true))
+    const { p } = escenario([previa()], { buscar })
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual(sinComprobar)
+  })
+
+  it.each([
+    ['5xx', new MercadoPagoHttpError('x', 503)],
+    ['plazo', new MercadoPagoSinRespuesta('x', true)],
+    ['respuesta ilegible', new MercadoPagoRespuestaInvalida('x')],
+    ['error inesperado', new Error('boom')],
+  ])('PUT con %s → sin comprobar, sin GET', async (_t, err) => {
+    const { p, obtener } = escenario([previa()], { vencer: vi.fn().mockRejectedValue(err) })
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual(sinComprobar)
+    expect(obtener).not.toHaveBeenCalled()
+  })
+
+  it('PUT con 4xx y el GET dice que ya venció → procede', async () => {
+    const vencer = vi.fn().mockRejectedValue(new MercadoPagoHttpError('x', 400))
+    const obtener = vi.fn().mockResolvedValue({ id: 'pref-1', expiration_date_to: VENCIDA })
+    const { p, buscar } = escenario([previa()], { vencer, obtener })
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: false })
+    expect(obtener.mock.calls[0]![0]).toBe('pref-1')
+    expect(buscar).toHaveBeenCalledTimes(2)
+  })
+
+  it.each<[string, () => Promise<unknown>]>([
+    ['vigente', () => Promise.resolve({ expiration_date_to: VIGENTE })],
+    ['sin expiration_date_to', () => Promise.resolve({})],
+    ['con expiration_date_to que no es texto', () => Promise.resolve({ expiration_date_to: 0 })],
+    ['con fecha ilegible', () => Promise.resolve({ expiration_date_to: 'ayer' })],
+    ['ilegible', () => Promise.reject(new MercadoPagoRespuestaInvalida('x'))],
+  ])('PUT con 4xx y el GET %s → sin comprobar y revisión humana', async (_t, respuesta) => {
+    const vencer = vi.fn().mockRejectedValue(new MercadoPagoHttpError('x', 400))
+    const { p, log } = escenario([previa()], { vencer, obtener: vi.fn(respuesta) })
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual(sinComprobar)
+    expect(log.error).toHaveBeenCalledWith(expect.objectContaining({ revisionHumana: true }), expect.any(String))
+  })
+
+  it('previa de menos de 30 s y anterior a la mía: bloquea sin PUT', async () => {
+    const { p, vencer } = escenario([previa({ min: 10 / 60 })])
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual(enCurso)
+    expect(vencer).not.toHaveBeenCalled()
+  })
+
+  it.each(['pending', 'refunded', 'charged_back'])('previa con un pago %s: sin PUT', async (estado) => {
+    const { p, vencer } = escenario([previa()], { buscar: vi.fn().mockResolvedValue([pago(estado)]) })
+    await comprobarSegundoCobro(p)
+    expect(vencer).not.toHaveBeenCalled()
+  })
+
+  it('si otra candidata no se pudo consultar, no vence ninguna', async () => {
+    const buscar = vi.fn().mockImplementation((ref: string) =>
+      ref === referenciaParaMercadoPago(idTx(2)) ? Promise.resolve([]) : Promise.reject(new MercadoPagoSinRespuesta('x', false)),
+    )
+    const { p, vencer } = escenario([previa(), previa({ n: 3 })], { buscar })
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual(sinComprobar)
+    expect(vencer).not.toHaveBeenCalled()
+  })
+
+  it.each([34, 36])('previa de %i min: solo se vence por debajo de 35', async (min) => {
+    const { p, vencer } = escenario([previa({ min })])
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: false })
+    expect(vencer).toHaveBeenCalledTimes(min < 35 ? 1 : 0)
+  })
+
+  it('solo vence ids con forma de preferencia (ni sintéticos ni numéricos), sin repetir', async () => {
+    const eventos = [
+      { type: 'CHARGE_ACTION_REQUIRED', pspReference: 'pref-1' },
+      { type: 'CHARGE_ACTION_REQUIRED', pspReference: '123456789' },
+      { type: 'CANCEL_FAILURE', pspReference: 'sin-psp:anulacion-fallida:6f1c2a4e-0000-4000-8000-000000000001' },
+      { type: 'CHARGE_ACTION_REQUIRED', pspReference: 'pref-2' },
+      { type: 'INFO', pspReference: '' },
+    ]
+    const { p, vencer } = escenario([previa({ eventos })])
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: false })
+    expect(vencer.mock.calls.map((c) => c[0])).toEqual(['pref-1', 'pref-2'])
+    const claves = vencer.mock.calls.map((c) => (c[1] as { claveIdempotencia: string }).claveIdempotencia)
+    expect(new Set(claves).size).toBe(2)
+  })
+
+  it('una previa con solo un id numérico no se vence y procede', async () => {
+    const { p, vencer, buscar } = escenario([previa({ psp: '123456789', eventos: [] })])
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: false })
+    expect(vencer).not.toHaveBeenCalled()
+    expect(buscar).toHaveBeenCalledTimes(1)
+  })
+
+  it(`vence como mucho ${MAX_CANDIDATAS} preferencias`, async () => {
+    const eventos = Array.from({ length: MAX_CANDIDATAS + 3 }, (_v, i) => ({ type: 'CHARGE_ACTION_REQUIRED', pspReference: `pref-${i + 1}` }))
+    const { p, vencer } = escenario([previa({ eventos })])
+    await comprobarSegundoCobro(p)
+    expect(vencer).toHaveBeenCalledTimes(MAX_CANDIDATAS)
+  })
+
+  it('solo pagos rechazados o cancelados: se vence', async () => {
+    const { p, vencer } = escenario([previa()], { buscar: vi.fn().mockResolvedValue([pago('rejected'), pago('cancelled')]) })
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: false })
+    expect(vencer).toHaveBeenCalledTimes(1)
+  })
+
+  it('la clave de idempotencia cumple el alfabeto, es determinista y depende de las dos transacciones', async () => {
+    const clave = async (n: number, mia = MIA) => {
+      const { p, vencer } = escenario([previa({ n })], { extra: { transactionId: mia } })
+      await comprobarSegundoCobro(p)
+      return (vencer.mock.calls[0]![1] as { claveIdempotencia: string }).claveIdempotencia
+    }
+    const base = await clave(2)
+    expect(base).toMatch(/^vencer-guardia-[A-Za-z0-9_-]+$/)
+    expect(base).toMatch(/^[A-Za-z0-9_-]{8,128}$/)
+    expect(await clave(2)).toBe(base)
+    expect(await clave(3)).not.toBe(base)
+    expect(await clave(2, idTx(9))).not.toBe(base)
+  })
+
+  it('si tras vencer quedan menos de 4 s para crear → sin comprobar («reintente»)', async () => {
+    const { p } = escenario([previa()], { extra: { restanteMs: () => 3_999 } })
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual(sinComprobar)
+  })
+
+  it('con poco plazo pero nada que vencer procede como antes', async () => {
+    const { p } = escenario([previa({ min: 40 })], { extra: { restanteMs: () => 3_999 } })
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: false })
+  })
+
+  it('PUT colgado: la fase de vencer se corta sola a los 3 s y no lanza', async () => {
+    const vencer = vi.fn(
+      (_id: string, _params: unknown, signal: AbortSignal) =>
+        new Promise((_res, rej) => signal.addEventListener('abort', () => rej(new MercadoPagoSinRespuesta('x', true)))),
+    )
+    const { p } = escenario([previa()], { vencer })
+    const t0 = Date.now()
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual(sinComprobar)
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(2_900)
+    expect(Date.now() - t0).toBeLessThan(4_000)
+  })
+
+  it('no loguea el init_point', async () => {
+    const vencer = vi.fn().mockResolvedValue({ id: 'pref-1', init_point: 'https://www.mercadopago.com.co/secreto' })
+    const { p, log } = escenario([previa()], { vencer })
+    await comprobarSegundoCobro(p)
+    expect(JSON.stringify([log.info.mock.calls, log.warn.mock.calls, log.error.mock.calls])).not.toContain('secreto')
   })
 })
