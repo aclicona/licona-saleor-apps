@@ -6,6 +6,7 @@ import { obtenerTransaccionesDelCheckout, type TransaccionDeCheckout } from './s
 import {
   MENSAJE_PAGO_EN_CURSO,
   MENSAJE_SIN_COMPROBAR,
+  MENSAJE_TRANSACCION_AJENA,
   TTL_AJENA_MS,
   ajenaViva,
   comprobarSegundoCobro,
@@ -580,5 +581,69 @@ describe('transacción viva de otra App del mismo checkout (B-3060)', () => {
     getTransaction.mockRejectedValue(new Error('caída'))
     expect(await comprobar()).toEqual({ bloquear: true, message: MENSAJE_PAGO_EN_CURSO })
     sinConsultas()
+  })
+})
+
+describe('la transacción que llega a iniciar es de otra App (B-3068)', () => {
+  const mia = (extra: Partial<TransaccionDeCheckout> = {}) =>
+    txn(MIA, MIN, { createdBy: OTRA_APP, events: [evento('CHARGE_ACTION_REQUIRED', `psp-${MIA}`, OTRA_APP)], ...extra })
+  const saleor = (extra: Record<string, unknown> = {}, ...transacciones: TransaccionDeCheckout[]) =>
+    vi.mocked(obtenerTransaccionesDelCheckout).mockResolvedValue(respuesta(transacciones, extra))
+  const sinConsultas = () => {
+    expect(getTransaction).not.toHaveBeenCalled()
+    expect(findTransactionsByReference).not.toHaveBeenCalled()
+  }
+
+  it('el mensaje fijo es el que reconoce el storefront', () => {
+    expect(MENSAJE_TRANSACCION_AJENA).toBe('Este pago se inició con otro medio de pago')
+  })
+
+  it.each([
+    ['con indicio de cobro', mia()],
+    ['sin indicio de cobro y de hace 2 horas', mia({ createdAt: hace(120 * MIN), pspReference: '', events: [] })],
+    ['ya cobrada', mia({ events: [evento('CHARGE_SUCCESS', 'p', OTRA_APP)] })],
+  ])('%s: rechaza sin consultar la pasarela y lo avisa', async (_t, t) => {
+    saleor({}, t, txn('propia', MIN))
+    expect(await comprobar()).toEqual({ bloquear: true, message: MENSAJE_TRANSACCION_AJENA })
+    sinConsultas()
+    expect(log.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ decision: 'transaccion_ajena', restanteMs: 12_000 }),
+      expect.any(String),
+    )
+  })
+
+  it('manda sobre el cobro vivo de una tercera transacción ajena', async () => {
+    saleor({}, mia(), txn('ajena', MIN, { createdBy: OTRA_APP, events: [evento('CHARGE_ACTION_REQUIRED', 'psp-ajena', OTRA_APP)] }))
+    expect(await comprobar()).toEqual({ bloquear: true, message: MENSAJE_TRANSACCION_AJENA })
+  })
+
+  it('la propia con indicio de cobro procede como siempre', async () => {
+    saleor({}, txn(MIA, MIN, { events: [evento('CHARGE_ACTION_REQUIRED', `psp-${MIA}`)] }))
+    expect(await comprobar()).toEqual({ bloquear: false })
+  })
+
+  it.each([
+    ['autor usuario', {}, [mia({ createdBy: USUARIO })]],
+    ['autor nulo', {}, [mia({ createdBy: null })]],
+    ['sin appId', { appId: undefined }, [mia()]],
+    ['ausente de la lista', {}, []],
+  ])('con %s procede', async (_t, extra, transacciones) => {
+    saleor(extra, ...(transacciones as TransaccionDeCheckout[]))
+    expect(await comprobar()).toEqual({ bloquear: false })
+  })
+
+  it('con Saleor sin responder procede', async () => {
+    vi.mocked(obtenerTransaccionesDelCheckout).mockRejectedValue(new Error('caída'))
+    expect(await comprobar()).toEqual({ bloquear: false })
+  })
+
+  it('regresión: la transacción original sigue siendo candidata en su App y ajena sin final en la otra', async () => {
+    const original = txn('original', MIN, { events: [evento('CHARGE_ACTION_REQUIRED', 'psp-original')] })
+    // En su propia App: se consulta a Wompi.
+    saleor({}, txn(MIA, 0, { pspReference: '' }), original)
+    expect(await comprobar()).toEqual({ bloquear: true, message: MENSAJE_PAGO_EN_CURSO })
+    expect(getTransaction).toHaveBeenCalledWith('psp-original', expect.any(AbortSignal))
+    // Vista desde la otra App: bloquea sin consultar.
+    expect(ajenaViva(original, OTRA_APP.id, AHORA)).toBe(true)
   })
 })

@@ -67,6 +67,13 @@ Antes de crear una transacción en Wompi (tras validar CARD/PSE y antes del acce
 permiso `HANDLE_PAYMENTS`, timeout 4 s) y pregunta a Wompi por las propias que siguen abiertas. Saleor solo sabe lo
 que se le reportó: **para las propias, la verdad es Wompi** (las de otra App, abajo). Solo aplica si `sourceObject.id` es un Checkout.
 
+**Transacción actual de otra App (B-3068).** Primera comprobación: si la transacción que llega a iniciar existe en la
+lista con `createdBy` de una App distinta de esta (clave de idempotencia reutilizada con otra pasarela), se rechaza
+con «Este pago se inició con otro medio de pago» (`MENSAJE_TRANSACCION_AJENA`, copia literal en el storefront), sin
+consultar Wompi, sin TTL ni condición de indicio de cobro, y con `warn` `decision: transaccion_ajena`. La respuesta
+**no lleva `pspReference`, `data` ni `actions`**: un `CHARGE_FAILURE` con `pspReference` es final y liberaría el cobro
+vivo de la otra pasarela. Fail-open: sin `appId`, autor nulo o usuario, transacción ausente o Saleor sin responder.
+
 **Candidata:** otra transacción del checkout **de esta App** (`createdBy` frente a `app { id }`; sin autor
 conocido, o si Saleor no devuelve `app`, no se descarta), creada hace menos del TTL y sin resultado final.
 
@@ -102,6 +109,7 @@ valida contra el esquema con `SALEOR_SCHEMA_PATH=<schema.graphql> pnpm --filter 
 
 | Situación | Resultado |
 |---|---|
+| La transacción actual es de otra App (B-3068) | rechaza: «Este pago se inició con otro medio de pago», sin consultar Wompi |
 | Transacción viva de otra App (B-3060) | rechaza: «Ya hay un pago en curso para este carrito», sin consultar Wompi |
 | Sin candidatas (y sin lo anterior) | procede |
 | Alguna candidata `PENDING` o `APPROVED` en Wompi (o con un estado desconocido) | rechaza: «Ya hay un pago en curso para este carrito» |

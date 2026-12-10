@@ -5,6 +5,7 @@ import {
   MAX_CANDIDATAS,
   MENSAJE_PAGO_EN_CURSO,
   MENSAJE_SIN_COMPROBAR,
+  MENSAJE_TRANSACCION_AJENA,
   TTL_AJENA_MS,
   TTL_BLOQUEO_MS,
   ajenaViva,
@@ -353,5 +354,64 @@ describe('transacción viva de otra App del mismo checkout (B-3060)', () => {
     const { p } = parametros([tx({ n: 3 }), ajena()], buscar)
     await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: true, message: MENSAJE_PAGO_EN_CURSO })
     expect(buscar).not.toHaveBeenCalled()
+  })
+})
+
+describe('la transacción que llega a iniciar es de otra App (B-3068)', () => {
+  const otraApp = { __typename: 'App', id: OTRA_APP }
+  const mia = (extra: Partial<TxOpc> = {}) =>
+    tx({ n: 1, min: 1, psp: 'wompi-1', autor: otraApp, eventos: [{ type: 'CHARGE_ACTION_REQUIRED', pspReference: 'wompi-1', createdBy: otraApp }], ...extra })
+  const correr = async (transacciones: unknown, extra: Partial<ParametrosGuardia> = {}) => {
+    const buscar = vi.fn().mockResolvedValue([])
+    const { p, log } = parametros(transacciones, buscar, extra)
+    return { resultado: await comprobarSegundoCobro(p), buscar, log }
+  }
+
+  it('el mensaje fijo es el que reconoce el storefront', () => {
+    expect(MENSAJE_TRANSACCION_AJENA).toBe('Este pago se inició con otro medio de pago')
+  })
+
+  it.each([
+    ['con indicio de cobro', mia()],
+    ['sin indicio de cobro y de hace 2 horas', mia({ min: 120, psp: '', eventos: [] })],
+    ['ya cobrada', mia({ eventos: [{ type: 'CHARGE_SUCCESS', pspReference: 'w', createdBy: otraApp }] })],
+  ])('%s: rechaza sin consultar la pasarela y lo avisa', async (_t, t) => {
+    const { resultado, buscar, log } = await correr([t, tx({ n: 2 })])
+    expect(resultado).toEqual({ bloquear: true, message: MENSAJE_TRANSACCION_AJENA })
+    expect(buscar).not.toHaveBeenCalled()
+    expect(log.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ decision: 'transaccion_ajena', restanteMs: 10_000 }),
+      expect.any(String),
+    )
+  })
+
+  it('manda sobre el cobro vivo de una tercera transacción ajena', async () => {
+    const { resultado } = await correr([mia(), mia({ n: 2 })])
+    expect(resultado).toEqual({ bloquear: true, message: MENSAJE_TRANSACCION_AJENA })
+  })
+
+  it('la propia con indicio de cobro procede como siempre', async () => {
+    const { resultado } = await correr([tx({ n: 1 })])
+    expect(resultado).toEqual({ bloquear: false })
+  })
+
+  it.each<[string, unknown, Partial<ParametrosGuardia>]>([
+    ['autor usuario', [mia({ autor: { __typename: 'User' } })], {}],
+    ['autor nulo', [mia({ autor: null })], {}],
+    ['sin appId', [mia()], { appId: undefined }],
+    ['transacción ausente de la lista', [], {}],
+    ['sin lista de Saleor', undefined, {}],
+  ])('con %s procede', async (_t, transacciones, extra) => {
+    const { resultado } = await correr(transacciones, extra)
+    expect(resultado).toEqual({ bloquear: false })
+  })
+
+  it('regresión: la transacción original sigue siendo candidata en su App y ajena sin final en la otra', async () => {
+    const original = tx({ n: 2, min: 1 })
+    const buscar = vi.fn().mockResolvedValue([pago('pending')])
+    const { p } = parametros([tx({ n: 1 }), original], buscar)
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: true, message: MENSAJE_PAGO_EN_CURSO })
+    expect(buscar).toHaveBeenCalledTimes(1)
+    expect(ajenaViva(original, OTRA_APP, AHORA)).toBe(true)
   })
 })

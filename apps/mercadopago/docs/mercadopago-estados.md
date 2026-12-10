@@ -243,6 +243,14 @@ Ventana de carrera de wompi: una candidata sin pagos creada hace menos de 30 s y
 bloquea con «pago en curso» (el comprador puede estar pagándola ahora). Sin datos del checkout deja pasar
 (fail-open, como wompi).
 
+**Transacción actual de otra App (B-3068).** Primera comprobación: si la transacción que llega a iniciar está en
+`sourceObject.transactions` con `createdBy` de una App distinta de `recipient.id` (clave de idempotencia reutilizada con
+otra pasarela), se rechaza con «Este pago se inició con otro medio de pago» (`MENSAJE_TRANSACCION_AJENA`, copia literal
+en el storefront), sin llamar a Mercado Pago, sin TTL ni condición de indicio de cobro, y con `warn`
+`decision: transaccion_ajena`. La respuesta **no lleva `pspReference`, `data` ni `actions`**: un `CHARGE_FAILURE` con
+`pspReference` es final y liberaría el cobro vivo de la otra pasarela. Fail-open: sin `recipient.id`, autor nulo o
+usuario, transacción ausente o sin lista de transacciones.
+
 **Transacción viva de otra App (B-3060).** Antes de consultar nada, una transacción del checkout creada por otra App
 (p. ej. Wompi) rechaza el inicio con «Ya hay un pago en curso para este carrito» si cumple **todo**: no es la actual;
 `createdBy` es una App distinta de esta (las de usuarios/staff se ignoran; sin `recipient.id` o sin autor, vale el

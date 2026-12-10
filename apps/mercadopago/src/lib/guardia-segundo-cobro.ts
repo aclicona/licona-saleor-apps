@@ -28,6 +28,8 @@ import type { ClienteMercadoPago } from '../mercadopago/tipos.js'
 /** Mensajes fijos hacia Saleor: el texto de un error va solo al log. */
 export const MENSAJE_PAGO_EN_CURSO = 'Ya hay un pago en curso para este carrito'
 export const MENSAJE_SIN_COMPROBAR = 'No se pudo comprobar un pago anterior; reintente'
+/** B-3068: el storefront lo reconoce por este literal (`paymentErrors.ts`) y la otra App usa el mismo. */
+export const MENSAJE_TRANSACCION_AJENA = 'Este pago se inició con otro medio de pago'
 
 /**
  * Edad máxima de una candidata SIN preferencia (sin `pspReference`): igual que la vigencia de la preferencia y el TTL
@@ -151,6 +153,15 @@ export function ajenaViva(t: Transaccion, appId: string | undefined, ahora: Date
   return ajenaSinFinal(t, appId) && ahora.getTime() - Date.parse(t.createdAt) < TTL_AJENA_MS
 }
 
+/**
+ * B-3068: ¿la transacción que Saleor manda a iniciar es de otra App? Pasa si el storefront reutiliza la clave de
+ * idempotencia con otra pasarela. Sin `appId`, autor App o la transacción en la lista no se puede afirmar.
+ */
+function esDeOtraApp(t: Transaccion | undefined, appId: string | undefined): boolean {
+  const autor = t?.createdBy
+  return appId !== undefined && autor?.__typename === 'App' && Boolean(autor.id) && autor.id !== appId
+}
+
 /** ¿Llegó a crearse una preferencia? Su id queda como `pspReference` de la transacción o de algún evento. */
 function conPreferencia(t: Transaccion): boolean {
   return Boolean(t.pspReference) || t.events.some(conPspDeMercadoPago)
@@ -220,6 +231,15 @@ export async function comprobarSegundoCobro(p: ParametrosGuardia): Promise<Resul
   if (!transacciones) return { bloquear: false }
 
   const appId = typeof p.appId === 'string' && p.appId !== '' ? p.appId : undefined
+  // B-3068: sin pspReference, data ni actions en la respuesta (la pone el webhook): un fallo con psp sería final y
+  // liberaría el cobro vivo de la otra pasarela. Sin TTL ni indicio de cobro.
+  if (esDeOtraApp(transacciones.find((t) => t.id === p.transactionId), appId)) {
+    p.log.warn(
+      { decision: 'transaccion_ajena', restanteMs: p.restanteMs() },
+      'Guardia de segundo cobro: la transacción es de otra App; no se crea el cobro',
+    )
+    return { bloquear: true, message: MENSAJE_TRANSACCION_AJENA }
+  }
   const ahora = (p.ahora ?? (() => new Date()))()
   const ajena = transacciones.find((t) => t.id !== p.transactionId && ajenaViva(t, appId, ahora))
   if (ajena) {

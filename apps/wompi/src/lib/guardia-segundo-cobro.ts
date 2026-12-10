@@ -19,6 +19,8 @@ import { WompiHttpError } from './wompi-error.js'
 /** Mensajes fijos hacia Saleor: el texto de un error va solo al log. */
 export const MENSAJE_PAGO_EN_CURSO = 'Ya hay un pago en curso para este carrito'
 export const MENSAJE_SIN_COMPROBAR = 'No se pudo comprobar un pago anterior; reintente'
+/** B-3068: el storefront lo reconoce por este literal (`paymentErrors.ts`) y la otra App usa el mismo. */
+export const MENSAJE_TRANSACCION_AJENA = 'Este pago se inició con otro medio de pago'
 
 const TTL_POR_DEFECTO_MIN = 30
 /** Por debajo de esta edad, una transacción sin rastro en Wompi puede estar creándose ahora mismo. */
@@ -140,6 +142,15 @@ export function seleccionarCandidatas(
   }
 }
 
+/**
+ * B-3068: ¿la transacción que Saleor manda a iniciar es de otra App? Pasa si el storefront reutiliza la clave de
+ * idempotencia con otra pasarela. Sin `appId`, autor App o la transacción en la lista no se puede afirmar.
+ */
+function esDeOtraApp(t: TransaccionDeCheckout | undefined, appId: string | undefined): boolean {
+  const autor = t?.createdBy
+  return appId !== undefined && autor?.__typename === 'App' && Boolean(autor.id) && autor.id !== appId
+}
+
 /** Lo que Wompi dijo de una candidata: sus estados (vacío = sin rastro) o que no se pudo preguntar. */
 export type ConsultaWompi = { tipo: 'wompi'; estados: string[] } | { tipo: 'fallo' }
 
@@ -246,6 +257,15 @@ export async function comprobarSegundoCobro(p: ParametrosGuardia): Promise<Resul
     )
   }
 
+  // B-3068: sin pspReference, data ni actions en la respuesta (la pone el webhook): un fallo con psp sería final y
+  // liberaría el cobro vivo de la otra pasarela. Sin TTL ni indicio de cobro.
+  if (esDeOtraApp(transacciones.find((t) => t.id === p.transactionId), appId)) {
+    p.log.warn(
+      { decision: 'transaccion_ajena', restanteMs: p.restanteMs() },
+      'Guardia de segundo cobro: la transacción es de otra App; no se crea el cobro',
+    )
+    return { bloquear: true, message: MENSAJE_TRANSACCION_AJENA }
+  }
   const ahora = new Date()
   const ajena = transacciones.find((t) => t.id !== p.transactionId && ajenaViva(t, appId, ahora))
   if (ajena) {

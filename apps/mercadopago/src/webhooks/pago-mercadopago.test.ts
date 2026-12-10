@@ -10,7 +10,7 @@ vi.mock('@licona/webhook-utils', async (importOriginal) => ({
 
 import { verifySaleorWebhook } from '@licona/webhook-utils'
 import type { ConfigPagos } from '../config.js'
-import { MENSAJE_PAGO_EN_CURSO } from '../lib/guardia-segundo-cobro.js'
+import { MENSAJE_PAGO_EN_CURSO, MENSAJE_TRANSACCION_AJENA } from '../lib/guardia-segundo-cobro.js'
 import { referenciaParaMercadoPago } from '../lib/referencia.js'
 import {
   MENSAJE_IMPORTE_INVALIDO,
@@ -216,6 +216,20 @@ describe('TRANSACTION_INITIALIZE_SESSION encendido: preferencia de Checkout Pro'
     const f = fetchDoble({ crear: () => Promise.resolve(json(PREF, 201)) })
     const { promesa } = inicio({ ...INICIO, sourceObject: { ...INICIO.sourceObject, transactions: [otra] } }, f)
     expect((await promesa).body).toEqual({ result: 'CHARGE_FAILURE', amount: 120000, message: MENSAJE_PAGO_EN_CURSO })
+    expect(f).not.toHaveBeenCalled()
+  })
+
+  it('guardia: la transacción actual es de otra App → CHARGE_FAILURE sin pspReference y sin llamar a Mercado Pago (B-3068)', async () => {
+    const actual = {
+      id: TX_ID,
+      pspReference: 'wompi-1',
+      createdAt: new Date(AHORA.getTime() - 60_000).toISOString(),
+      createdBy: { __typename: 'App', id: 'QXBwOjI=' },
+      events: [],
+    }
+    const f = fetchDoble({ crear: () => Promise.resolve(json(PREF, 201)) })
+    const { promesa } = inicio({ ...INICIO, sourceObject: { ...INICIO.sourceObject, transactions: [actual] } }, f)
+    expect((await promesa).body).toEqual({ result: 'CHARGE_FAILURE', amount: 120000, message: MENSAJE_TRANSACCION_AJENA })
     expect(f).not.toHaveBeenCalled()
   })
 
