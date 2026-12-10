@@ -451,7 +451,12 @@ async function conciliarCobros(deps: DependenciasConciliacion, desde: Date): Pro
     return r
   }
   const memoria = deps.memoria ?? nuevaMemoriaConciliacion()
-  avisarDoblesCobros(listado.transacciones, appId, deps, memoria, r)
+  // Un aviso nunca debe tumbar la conciliación.
+  try {
+    avisarDoblesCobros(listado.transacciones, appId, deps, memoria, r)
+  } catch (err) {
+    log.error({ paso: 'cobros', ...resumenError(err) }, 'Conciliación: falló la comprobación de doble cobro; requiere revisión humana')
+  }
   const abiertas = listado.transacciones.filter((t) => esCobroAbierto(t, appId))
   // M3: la preferencia aún vigente (inicio + vigencia + margen) no se consulta: no se cerraría y gastaría turno. Un
   // aprobado sin notificar se recupera en la primera corrida tras el vencimiento.

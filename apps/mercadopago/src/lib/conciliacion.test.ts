@@ -409,6 +409,20 @@ describe('B-3071: dos transacciones cobradas del mismo carrito o pedido', () => 
     expect(r.cobros).toMatchObject({ doblesCobros: 1 })
   })
 
+  it('si el aviso falla, la corrida sigue conciliando y deja el fallo en el log sin su texto', async () => {
+    const rota = cobrada(3)
+    Object.defineProperty(rota, 'orderId', {
+      get: () => {
+        throw new TypeError('comprador@example.com')
+      },
+    })
+    const m = montar({ abiertas: [rota, abierta()], pagos: () => [pago(555, 'approved')] })
+    const r = await m.correr()
+    expect(m.log.error).toHaveBeenCalledWith({ paso: 'cobros', tipo: 'TypeError' }, expect.stringContaining('doble cobro'))
+    expect(JSON.stringify(m.log.error.mock.calls)).not.toMatch(/comprador@example\.com/)
+    expect(r.cobros).toMatchObject({ recuperadas: 1, doblesCobros: 0 })
+  })
+
   it('tras reembolsar una, la clave se poda de la memoria', async () => {
     const memoria = nuevaMemoriaConciliacion()
     await montar({ abiertas: [cobrada(1), cobrada(2)], memoria }).correr()

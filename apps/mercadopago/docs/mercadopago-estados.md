@@ -545,9 +545,12 @@ otra también está cobrada, la corrida siguiente lo marca (abajo).
 reporta a Saleor, no llama a Mercado Pago ni reembolsa: una persona decide. Repetido en corridas siguientes baja a
 `warn` con `repetido: true`; si una se reembolsa, deja de avisar. Contador: `doblesCobros`. Límites:
 
-- Solo ve transacciones con un `CHARGE_ACTION_REQUIRED` dentro de la ventana de 7 días: un cobro de otra App que nunca
-  lo tuvo, o uno más viejo, no entra.
-- Tope de páginas del listado (5 de 50): lo que quede fuera no se cruza.
+- Solo ve transacciones con un `CHARGE_ACTION_REQUIRED` dentro de la ventana de 7 días. No se detecta el doble cobro
+  si la segunda transacción es de otra pasarela y no tuvo `CHARGE_ACTION_REQUIRED`, ni si la primera quedó fuera de la
+  ventana.
+- Un pago dividido legítimo (dos cobros parciales del mismo pedido) también se marca: lo descarta la persona que revisa.
+- Con un reembolso parcial la transacción sigue con `chargedAmount` > 0: el aviso se repite.
+- Tope de páginas del listado (5 de 50): lo que quede fuera no se ve.
 - Solo deja un log: sin vigilante que lo lea no se entera nadie (ver el checklist previo al encendido).
 - Un pago en efectivo pendiente aún no está cobrado: el grupo se marca cuando Saleor tenga su `CHARGE_SUCCESS`.
 
