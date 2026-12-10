@@ -278,14 +278,18 @@ final. Este caso entra en la prueba real previa a encender Mercado Pago.
 **Vencer la preferencia anterior (B-3070).** La fase de consultas decide igual que antes; solo si decide proceder
 entra una segunda fase, para no dejar dos preferencias pagables a la vez (dos pestañas):
 
-- Se vencen las preferencias de las candidatas consultadas bien, sin pagos o solo con `rejected`/`cancelled`, creadas
-  hace menos de 35 min (vigencia + `HOLGURA_RELOJ_MS`). Los ids salen del `pspReference` de la transacción y de sus
-  eventos con forma de preferencia (ni sintéticos ni numéricos), sin repetir y como mucho 5.
-- Por cada una: `PUT /checkout/preferences/{id}` con `expiration_date_to` = ahora (`X-Idempotency-Key`:
-  `vencer-guardia-<hash de la anterior y la preferencia>-<hash de la actual>`) y después se repite la búsqueda de pagos.
-  Un pago que bloquee → «Ya hay un pago en curso para este carrito».
-- Si el PUT da 4xx se relee la preferencia: solo se acepta si su `expiration_date_to` ya pasó; si no, «reintente» y
-  `revisionHumana`. Cualquier otro fallo (red, 5xx, plazo, relectura ilegible, segunda búsqueda caída) → «reintente».
+- Se vencen las preferencias de las transacciones propias creadas hace menos de 35 min (vigencia +
+  `HOLGURA_RELOJ_MS`): las candidatas consultadas sin ningún estado que bloquee (también `refunded`, `charged_back` o
+  uno desconocido) y las cerradas con `CHARGE_FAILURE` sin cobro, que la fase 1 no consulta. Los ids salen del
+  `pspReference` de la transacción y de sus eventos con forma de preferencia (ni sintéticos ni numéricos), sin repetir
+  y como mucho 5, las más recientes primero; si sobran, `warn` con `preferenciasSinVencer`.
+- Por cada una: `PUT /checkout/preferences/{id}` con `expiration_date_to` = ahora − 60 s, nunca antes del `createdAt` de
+  la transacción ni en el futuro (`X-Idempotency-Key`:
+  `vencer-guardia-<hash de la anterior y la preferencia>-<hash de la actual>`) y después se repite la búsqueda de pagos
+  (para las de `CHARGE_FAILURE` es la única). Un pago que bloquee → «Ya hay un pago en curso para este carrito».
+- Un 2xx del PUT solo cuenta si el `expiration_date_to` devuelto, cuando viene, ya pasó; si no, «reintente» y
+  `revisionHumana`. Si el PUT da 4xx se relee la preferencia con la misma regla (aquí el campo es obligatorio).
+  Cualquier otro fallo (red, 5xx, plazo, relectura ilegible, segunda búsqueda caída) → «reintente».
 - Tope de 3 s para toda la fase; si al terminar quedan menos de 4 s del plazo para crear, «reintente».
 - La transacción anterior **no se cierra en Saleor**.
 
@@ -296,15 +300,15 @@ entra una segunda fase, para no dejar dos preferencias pagables a la vez (dos pe
 - Un pago en vuelo que Mercado Pago registre después de la segunda búsqueda queda sin cruzar (la conciliación lo hace
   visible en su transacción).
 - Reiniciar la MISMA transacción crea otra preferencia sin vencer la suya (la actual no es candidata).
-- No se vencen ni consultan las candidatas o preferencias que pasen de 5, ni se vencen las de más de 35 min (se dan
-  por vencidas por edad). Si la búsqueda de Mercado Pago tarda en indexar un pago, no lo ve.
+- La fase 1 consulta como mucho 5 candidatas y la fase 2 vence como mucho 5 preferencias; no se vencen las de más de
+  35 min (se dan por vencidas por edad). Si la búsqueda de Mercado Pago tarda en indexar un pago, no lo ve.
 - Entre pasarelas no cambia nada (arriba).
 
 **Checklist previo al encendido (sandbox):**
 
 | Prueba | Qué se espera |
 |---|---|
-| `PUT` con `expiration_date_to` = ahora sobre una preferencia vigente e intentar pagarla (checkout nuevo y ya abierto) | No admite el pago |
+| `PUT` con `expiration_date_to` = ahora − 60 s sobre una preferencia vigente e intentar pagarla (checkout nuevo y ya abierto) | No admite el pago |
 | `PUT` sobre una preferencia ya vencida | 2xx, o 4xx con un `GET` cuyo `expiration_date_to` ya pasó |
 | Repetir la misma `X-Idempotency-Key` con otro `expiration_date_to` | No falla de forma que bloquee el reintento del comprador |
 

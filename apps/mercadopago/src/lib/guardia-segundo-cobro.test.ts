@@ -108,7 +108,7 @@ describe('guardia de segundo cobro de Mercado Pago (B-2820)', () => {
       ['la propia', tx({ n: 1 })],
       ['de un usuario', tx({ n: 2, autor: { __typename: 'User' } })],
       ['ya cobrada (CHARGE_SUCCESS)', tx({ n: 2, eventos: [{ type: 'CHARGE_SUCCESS', pspReference: '77' }] })],
-      ['fallada con psp', tx({ n: 2, psp: '', eventos: [{ type: 'CHARGE_FAILURE', pspReference: 'pref-9' }] })],
+      ['fallada con psp y más de 35 min', tx({ n: 2, min: 36, psp: '', eventos: [{ type: 'CHARGE_FAILURE', pspReference: 'pref-9' }] })],
       ['fallada por esta App sin rastro en MP', tx({ n: 2, psp: '', eventos: [{ type: 'CHARGE_FAILURE' }] })],
       [
         'sin preferencia (sin pspReference) y más vieja que el TTL',
@@ -456,7 +456,7 @@ describe('vencer la preferencia anterior antes de crear otra (B-3070)', () => {
     await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: false })
     expect(vencer).toHaveBeenCalledTimes(1)
     expect(vencer.mock.calls[0]![0]).toBe('pref-1')
-    expect(vencer.mock.calls[0]![1]).toMatchObject({ venceEn: AHORA })
+    expect(vencer.mock.calls[0]![1]).toMatchObject({ venceEn: new Date(AHORA.getTime() - 60_000) })
     expect(vencer.mock.calls[0]![2]).toBeInstanceOf(AbortSignal)
     expect(buscar).toHaveBeenCalledTimes(2)
     expect(buscar.mock.calls[1]![0]).toBe(referenciaParaMercadoPago(idTx(2)))
@@ -515,10 +515,80 @@ describe('vencer la preferencia anterior antes de crear otra (B-3070)', () => {
     expect(vencer).not.toHaveBeenCalled()
   })
 
-  it.each(['pending', 'refunded', 'charged_back'])('previa con un pago %s: sin PUT', async (estado) => {
-    const { p, vencer } = escenario([previa()], { buscar: vi.fn().mockResolvedValue([pago(estado)]) })
+  it('previa con un pago pending: sin PUT', async () => {
+    const { p, vencer } = escenario([previa()], { buscar: vi.fn().mockResolvedValue([pago('pending')]) })
     await comprobarSegundoCobro(p)
     expect(vencer).not.toHaveBeenCalled()
+  })
+
+  it.each(['refunded', 'charged_back', 'estado_nuevo'])('previa con un pago %s (no bloquea): se vence', async (estado) => {
+    const { p, vencer } = escenario([previa()], { buscar: vi.fn().mockResolvedValue([pago(estado)]) })
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: false })
+    expect(vencer).toHaveBeenCalledTimes(1)
+  })
+
+  describe('previa propia con CHARGE_FAILURE (fuera de la fase 1)', () => {
+    const fallada = (extra: Partial<TxOpc> = {}) => previa({ eventos: [{ type: 'CHARGE_FAILURE', pspReference: 'pref-1' }], ...extra })
+
+    it('de menos de 35 min: vence su preferencia, la busca una vez y procede', async () => {
+      const { p, vencer, buscar } = escenario([fallada()])
+      await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: false })
+      expect(vencer.mock.calls.map((c) => c[0])).toEqual(['pref-1'])
+      expect(buscar).toHaveBeenCalledTimes(1)
+      expect(buscar.mock.invocationCallOrder[0]!).toBeGreaterThan(vencer.mock.invocationCallOrder[0]!)
+    })
+
+    it('si aparece un pago vivo → «pago en curso»', async () => {
+      const { p } = escenario([fallada()], { buscar: vi.fn().mockResolvedValue([pago('approved')]) })
+      await expect(comprobarSegundoCobro(p)).resolves.toEqual(enCurso)
+    })
+
+    it('si no se puede vencer → sin comprobar', async () => {
+      const { p } = escenario([fallada()], { vencer: vi.fn().mockRejectedValue(new MercadoPagoHttpError('x', 503)) })
+      await expect(comprobarSegundoCobro(p)).resolves.toEqual(sinComprobar)
+    })
+
+    it.each<[string, Partial<TxOpc>]>([
+      ['de 36 min', { min: 36 }],
+      ['ya cobrada', { eventos: [{ type: 'CHARGE_FAILURE', pspReference: 'pref-1' }, { type: 'CHARGE_SUCCESS', pspReference: '77' }] }],
+      ['de un usuario', { autor: { __typename: 'User' } }],
+    ])('%s: no se vence', async (_t, extra) => {
+      const { p, vencer, buscar } = escenario([fallada(extra)])
+      await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: false })
+      expect(vencer).not.toHaveBeenCalled()
+      expect(buscar).not.toHaveBeenCalled()
+    })
+
+    it('con la fase 1 bloqueada no se vence', async () => {
+      const { p, vencer } = escenario([fallada(), previa({ n: 3 })], { buscar: vi.fn().mockResolvedValue([pago('pending')]) })
+      await expect(comprobarSegundoCobro(p)).resolves.toEqual(enCurso)
+      expect(vencer).not.toHaveBeenCalled()
+    })
+  })
+
+  it.each([
+    ['2 min', 2 * 60, 60],
+    ['40 s (no antes de su creación)', 40, 40],
+    ['con reloj adelantado (nunca en el futuro)', -20, 0],
+  ])('venceEn de una previa de %s', async (_t, edadSeg, haceSeg) => {
+    const { p, vencer } = escenario([previa({ min: edadSeg / 60 })])
+    await comprobarSegundoCobro(p)
+    expect(vencer.mock.calls[0]![1]).toMatchObject({ venceEn: new Date(AHORA.getTime() - haceSeg * 1000) })
+  })
+
+  it.each<[string, unknown]>([
+    ['vigente', VIGENTE],
+    ['que no es texto', 0],
+    ['ilegible', 'ayer'],
+  ])('un 2xx del PUT con expiration_date_to %s no cuenta → sin comprobar', async (_t, hasta) => {
+    const { p, log } = escenario([previa()], { vencer: vi.fn().mockResolvedValue({ expiration_date_to: hasta }) })
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual(sinComprobar)
+    expect(log.error).toHaveBeenCalledWith(expect.objectContaining({ revisionHumana: true }), expect.any(String))
+  })
+
+  it('un 2xx del PUT con expiration_date_to ya pasado cuenta', async () => {
+    const { p } = escenario([previa()], { vencer: vi.fn().mockResolvedValue({ expiration_date_to: VENCIDA }) })
+    await expect(comprobarSegundoCobro(p)).resolves.toEqual({ bloquear: false })
   })
 
   it('si otra candidata no se pudo consultar, no vence ninguna', async () => {
@@ -560,9 +630,11 @@ describe('vencer la preferencia anterior antes de crear otra (B-3070)', () => {
 
   it(`vence como mucho ${MAX_CANDIDATAS} preferencias`, async () => {
     const eventos = Array.from({ length: MAX_CANDIDATAS + 3 }, (_v, i) => ({ type: 'CHARGE_ACTION_REQUIRED', pspReference: `pref-${i + 1}` }))
-    const { p, vencer } = escenario([previa({ eventos })])
+    const { p, vencer, log } = escenario([previa({ eventos })])
     await comprobarSegundoCobro(p)
     expect(vencer).toHaveBeenCalledTimes(MAX_CANDIDATAS)
+    // `pref-1` del pspReference y de los eventos: 8 ids distintos, sobran 3.
+    expect(log.warn).toHaveBeenCalledWith(expect.objectContaining({ preferenciasSinVencer: 3 }), expect.any(String))
   })
 
   it('solo pagos rechazados o cancelados: se vence', async () => {

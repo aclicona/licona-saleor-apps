@@ -15,9 +15,9 @@
  *   sin consultar nada, con tope de edad `TTL_AJENA_MS` (5 min, B-3061; `TTL_BLOQUEO_MS` es solo de las propias).
  * - Sin tope de edad para las candidatas con preferencia (H-1): un pago en efectivo queda `pending` días.
  * - Ventana de carrera como wompi (M-1): una candidata sin pagos de menos de 30 s y anterior a la mía bloquea.
- * - Fase 2 (B-3070), solo si la fase 1 decide proceder: una preferencia anterior aún vigente y sin intento vivo (sin
- *   pagos, o solo `rejected`/`cancelled`) se VENCE (`PUT`) y se vuelve a buscar sus pagos antes de crear la nueva, para
- *   no dejar dos preferencias pagables. Si no se puede asegurar, bloquea con «reintente». La transacción anterior no
+ * - Fase 2 (B-3070), solo si la fase 1 decide proceder: una preferencia anterior aún vigente y sin pago que bloquee
+ *   (también la de una transacción propia cerrada con `CHARGE_FAILURE`) se VENCE (`PUT`) y se vuelve a buscar sus pagos
+ *   antes de crear la nueva, para no dejar dos preferencias pagables. Si no se puede asegurar, bloquea con «reintente». La transacción anterior no
  *   se cierra en Saleor. Riesgos en `docs/mercadopago-estados.md`.
  *
  * Contrato: NUNCA lanza. Sin datos del checkout deja pasar (fail-open, como wompi cuando Saleor no responde); si
@@ -55,7 +55,8 @@ const TIMEOUT_VENCER_MS = 3_000
 const MARGEN_CREAR_MS = 4_000
 /** Una candidata más vieja ya tiene la preferencia vencida: no hay nada que vencer. */
 const EDAD_MAXIMA_VENCIBLE_MS = EXPIRACION_PREFERENCIA_MS + HOLGURA_RELOJ_MS
-const SIN_INTENTO_VIVO: ReadonlySet<string> = new Set(['rejected', 'cancelled'])
+/** El vencimiento se fecha un poco atrás para que ya esté pasado aunque el reloj de Mercado Pago vaya retrasado. */
+const ATRASO_VENCIMIENTO_MS = 60_000
 export const ESTADOS_QUE_BLOQUEAN: readonly string[] = ['approved', 'authorized', 'pending', 'in_process', 'in_mediation']
 const BLOQUEAN: ReadonlySet<string> = new Set(ESTADOS_QUE_BLOQUEAN)
 const PREFIJO_CHECKOUT = 'Checkout:'
@@ -239,18 +240,44 @@ interface PorVencer {
   preferencias: string[]
 }
 
-/** Candidatas consultadas OK, sin intento vivo y con preferencia aún vigente; como mucho `MAX_CANDIDATAS` ids. */
-function seleccionarPorVencer(consultadas: ReadonlyArray<{ candidata: Transaccion; consulta: Consulta }>, ahora: Date): PorVencer[] {
+/**
+ * Propias cerradas con `CHARGE_FAILURE` (p. ej. un `cancelled`): la fase 1 no las consulta, pero su preferencia puede
+ * seguir pagable.
+ */
+function seleccionarFalladas(transacciones: readonly Transaccion[], miId: string, appId: string | undefined): Transaccion[] {
+  return transacciones.filter(
+    (t) => t.id !== miId && !esAjena(t, appId) && tieneResultadoFinal(t, appId) && !t.events.some((e) => e.type === 'CHARGE_SUCCESS'),
+  )
+}
+
+/** Las que aún tienen la preferencia vigente, las más recientes primero y como mucho `MAX_CANDIDATAS` ids. */
+function seleccionarPorVencer(previas: readonly Transaccion[], ahora: Date, log: ParametrosGuardia['log']): PorVencer[] {
   const vistos = new Set<string>()
-  return consultadas.flatMap(({ candidata, consulta }) => {
-    if (consulta.tipo !== 'mercadopago' || !consulta.estados.every((e) => SIN_INTENTO_VIVO.has(e))) return []
-    if (ahora.getTime() - Date.parse(candidata.createdAt) >= EDAD_MAXIMA_VENCIBLE_MS) return []
-    const preferencias = [...new Set(idsDePreferencia(candidata))]
-      .filter((id) => !vistos.has(id))
-      .slice(0, MAX_CANDIDATAS - vistos.size)
-    preferencias.forEach((id) => vistos.add(id))
-    return preferencias.length > 0 ? [{ candidata, preferencias }] : []
-  })
+  let sobrantes = 0
+  const porVencer = previas
+    .filter((t) => ahora.getTime() - Date.parse(t.createdAt) < EDAD_MAXIMA_VENCIBLE_MS)
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+    .flatMap((candidata) => {
+      const nuevos = [...new Set(idsDePreferencia(candidata))].filter((id) => !vistos.has(id))
+      const preferencias = nuevos.slice(0, Math.max(0, MAX_CANDIDATAS - vistos.size))
+      sobrantes += nuevos.length - preferencias.length
+      preferencias.forEach((id) => vistos.add(id))
+      return preferencias.length > 0 ? [{ candidata, preferencias }] : []
+    })
+  if (sobrantes > 0) {
+    log.warn({ preferenciasSinVencer: sobrantes }, 'Guardia de segundo cobro: más preferencias vigentes que el tope; quedan sin vencer')
+  }
+  return porVencer
+}
+
+/** Ya pasado y posterior a la creación de la preferencia; nunca en el futuro aunque `createdAt` venga adelantado. */
+function instanteDeVencimiento(createdAt: string, ahora: Date): Date {
+  return new Date(Math.min(ahora.getTime(), Math.max(ahora.getTime() - ATRASO_VENCIMIENTO_MS, Date.parse(createdAt))))
+}
+
+/** ¿El `expiration_date_to` que devuelve Mercado Pago ya pasó? Cualquier duda es «no». */
+function haVencido(hasta: unknown, ahora: Date): boolean {
+  return typeof hasta === 'string' && Date.parse(hasta) <= ahora.getTime()
 }
 
 const resumen = (valor: string) => createHash('sha256').update(valor).digest('hex').slice(0, 32)
@@ -264,7 +291,7 @@ function claveVencer(anteriorId: string, preferencia: string, miId: string): str
 async function yaVencida(preferencia: string, p: ParametrosGuardia, ahora: Date, signal: AbortSignal): Promise<boolean> {
   try {
     const { expiration_date_to: hasta } = await p.mercadopago.obtenerPreferencia(preferencia, signal)
-    return typeof hasta === 'string' && Date.parse(hasta) < ahora.getTime()
+    return haVencido(hasta, ahora)
   } catch (err) {
     p.log.error({ err, preferencia }, 'Guardia de segundo cobro: no se pudo releer la preferencia anterior')
     return false
@@ -276,8 +303,12 @@ async function vencer(v: PorVencer, preferencia: string, p: ParametrosGuardia, a
   const campos = { transaccionPrevia: v.candidata.id, preferencia }
   try {
     const claveIdempotencia = claveVencer(v.candidata.id, preferencia, p.transactionId)
-    await p.mercadopago.vencerPreferencia(preferencia, { venceEn: ahora, claveIdempotencia }, signal)
-    return true
+    const venceEn = instanteDeVencimiento(v.candidata.createdAt, ahora)
+    const { expiration_date_to: hasta } = await p.mercadopago.vencerPreferencia(preferencia, { venceEn, claveIdempotencia }, signal)
+    // Sin el campo basta el 2xx; si viene, tiene que decir que ya venció.
+    if (hasta === undefined || hasta === null || haVencido(hasta, ahora)) return true
+    p.log.error({ ...campos, revisionHumana: true }, 'Guardia de segundo cobro: la preferencia anterior sigue vigente tras el PUT')
+    return false
   } catch (err) {
     if (err instanceof MercadoPagoHttpError && err.status >= 400 && err.status < 500) {
       if (await yaVencida(preferencia, p, ahora, signal)) return true
@@ -358,7 +389,8 @@ export async function comprobarSegundoCobro(p: ParametrosGuardia): Promise<Resul
     )
   }
   const candidatas = seleccionarCandidatas(transacciones, p.transactionId, appId, ahora)
-  if (candidatas.length === 0) return { bloquear: false }
+  const falladas = seleccionarFalladas(transacciones, p.transactionId, appId)
+  if (candidatas.length === 0 && falladas.length === 0) return { bloquear: false }
 
   const signal = AbortSignal.any([p.signal, AbortSignal.timeout(TIMEOUT_FASE_MS)])
   const consultadas = await Promise.all(candidatas.map(async (c) => ({ candidata: c, consulta: await consultar(c, p, signal) })))
@@ -381,7 +413,8 @@ export async function comprobarSegundoCobro(p: ParametrosGuardia): Promise<Resul
   }
   if (decision === 'proceder') {
     p.log.info(campos, 'Guardia de segundo cobro: sin otro pago vivo')
-    const porVencer = seleccionarPorVencer(consultadas, ahora)
+    // Aquí ninguna candidata tiene un estado que bloquee ni una consulta fallida.
+    const porVencer = seleccionarPorVencer([...candidatas, ...falladas], ahora, p.log)
     return porVencer.length > 0 ? vencerAnteriores(porVencer, p, ahora) : { bloquear: false }
   }
   p.log.warn(campos, 'Guardia de segundo cobro: no se crea otra preferencia')
