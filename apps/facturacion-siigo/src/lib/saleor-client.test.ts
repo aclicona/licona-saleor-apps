@@ -70,6 +70,7 @@ const ORDEN = {
     },
   ],
   marca: null,
+  documento: null,
 }
 
 async function errorDe(p: Promise<unknown>): Promise<ErrorSaleor> {
@@ -116,6 +117,20 @@ describe('cliente de Saleor: leerPedido', () => {
         ],
       },
     })
+  })
+
+  it('la query pide el privateMetafield del documento', () => {
+    expect(QUERY_PEDIDO_PARA_FACTURAR).toContain('documento: privateMetafield(key: "facturacion.documento")')
+  })
+
+  it('con documento en el pedido, lo pasa crudo al cliente; sin él (o vacío), cliente null', async () => {
+    const crudo = '{"tipo":"CC","numero":"1020304050"}'
+    const con = await cliente(dobleFetch(json({ data: { order: { ...ORDEN, documento: crudo } } })).fetch).leerPedido('x')
+    expect(con!.pedido.cliente).toEqual({ documentoCrudo: crudo })
+    const vacio = await cliente(dobleFetch(json({ data: { order: { ...ORDEN, documento: '  ' } } })).fetch).leerPedido('x')
+    expect(vacio!.pedido.cliente).toBeNull()
+    const sin = await cliente(dobleFetch(json({ data: { order: ORDEN } })).fetch).leerPedido('x')
+    expect(sin!.pedido.cliente).toBeNull()
   })
 
   it('el pedido leído cuadra en mapearFactura', async () => {

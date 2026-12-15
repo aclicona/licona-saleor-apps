@@ -13,5 +13,5 @@
   ],
   "envio": { "bruto": 0, "neto": 0 },
   "total": 349200,
-  "cliente": { "documento": " 1020304050 " }
+  "cliente": { "documentoCrudo": " {\"tipo\":\"NIT\",\"numero\":\"900123456\",\"dv\":\"8\"} " }
 }

@@ -1,3 +1,5 @@
+import { leerDocumentoCliente } from '../../lib/documento-cliente.js'
+
 /**
  * Pedido de Saleor → cuerpo de `POST /v1/invoices` de Siigo (B-440, parte 1).
  *
@@ -24,8 +26,17 @@
  *  4. Consumidor final: identificación `222222222222`, persona natural. El cliente
  *     tiene que existir en la cuenta de Siigo; si el campo `person_type` sobra en
  *     el cuerpo de la factura, se quita en la parte 3.
- *  5. Con documento: se envía tal cual (recortado). Si es NIT, ¿Siigo lo quiere
- *     sin dígito de verificación?
+ *  5. «Factura a nombre de» (B-3204). Verificado en la doc de Siigo
+ *     (developers.siigo.com/docs/siigoapi/invoice/1-create-invoice/ y
+ *     /customer/1-create-customer/): `customer.identification` es obligatorio y
+ *     «debe existir y estar activo en Siigo Nube»; `branch_office` es opcional (0).
+ *     Crear el cliente desde la factura exige person_type, id_type, name, address
+ *     con códigos DANE, fiscal_responsibilities y contacts: datos que no tenemos,
+ *     así que NO se crea (sería a ciegas): si el cliente no existe, Siigo rechaza
+ *     y la factura queda en `error`; no se factura a consumidor final a escondidas.
+ *     SIN MEDIR contra la API real: que el NIT vaya SIN dígito de verificación en
+ *     `identification` (Siigo guarda `check_digit` aparte; se asume base sin DV) y
+ *     el código exacto de error cuando el cliente no existe.
  *
  * Redondeo: COP no usa decimales en la factura. Cada importe (precio unitario,
  * descuento de línea, envío, total) se redondea a pesos enteros con `Math.round`
@@ -67,7 +78,8 @@ export interface PedidoParaFacturar {
   envio: ImporteBrutoNeto
   /** Total cobrado (bruto). */
   total: number
-  cliente?: { documento?: string | null } | null
+  /** `documentoCrudo`: JSON de `facturacion.documento` tal cual lo guardó el checkout. */
+  cliente?: { documentoCrudo: string } | null
 }
 
 export interface ConfigCatalogo {
@@ -116,6 +128,7 @@ export type CodigoErrorMapeo =
   | 'cantidad_invalida'
   | 'importe_invalido'
   | 'totales_no_cuadran'
+  | 'documento_invalido'
 
 /**
  * Error tipado del mapeo. `detalle` no lleva datos personales: índice de línea,
@@ -158,11 +171,15 @@ function validarImporte(i: ImporteBrutoNeto, donde: string): void {
 }
 
 function clienteDe(pedido: PedidoParaFacturar): ClienteFactura {
-  const documento = pedido.cliente?.documento?.trim()
-  if (!documento) {
+  const crudo = pedido.cliente?.documentoCrudo?.trim()
+  if (!crudo) {
     return { identification: IDENTIFICACION_CONSUMIDOR_FINAL, branch_office: 0, person_type: 'Person' }
   }
-  return { identification: documento, branch_office: 0 }
+  const documento = leerDocumentoCliente(crudo)
+  // El detalle NUNCA lleva el valor: es un dato personal.
+  if (!documento) throw new ErrorDeMapeo('documento_invalido', 'facturacion.documento ilegible o inválido')
+  // NIT: base sin dígito de verificación (supuesto sin medir, ver cabecera nº 5).
+  return { identification: documento.numero, branch_office: 0 }
 }
 
 function base(i: ImporteBrutoNeto, preciosIncluyenIva: boolean): number {

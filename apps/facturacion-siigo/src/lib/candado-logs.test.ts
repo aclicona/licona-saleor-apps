@@ -33,7 +33,7 @@ import { describe, expect, it } from 'vitest'
 const NIVELES = new Set(['info', 'warn', 'error', 'debug', 'fatal', 'trace'])
 const RECEPTOR_LOG = /(^|\.)(log|logger)$/
 const CLAVE_PROHIBIDA =
-  /^(token|email|customer.*|nombre|name|firstName|lastName|documento|identification|identificacion|direccion|address|telefono|phone|items|factura|cuerpo|payload)$/i
+  /^(token|email|customer.*|nombre|name|firstName|lastName|documento|documentoCrudo|identification|identificacion|direccion|address|telefono|phone|items|factura|cuerpo|payload)$/i
 const CUERPO_O_CABECERAS = /^(req|request)\.(body|headers)$/
 
 export interface Violacion {

@@ -165,3 +165,17 @@ Cómo hacerlo, en este orden:
   cuenta real: la primera factura y la primera corrida de los dos scripts son también la prueba.
 - Añadir `app-facturacion` a la receta de Railway (`plantilla.toml`) y a su candado de variables cuando
   el servicio exista.
+
+## 7. «Factura a nombre de» (B-3204)
+
+Si el comprador pide la factura con su cédula, cédula de extranjería o NIT, el pedido trae esos datos en
+`facturacion.documento` y la factura sale a su nombre. **El cliente debe existir y estar activo en Siigo**
+(créalo a mano con su cédula o NIT; el NIT va **sin dígito de verificación** en la identificación). Si no
+existe, Siigo rechaza la factura y el pedido queda en `error` con el código de Siigo: se crea el cliente en
+Siigo y se reintenta a mano. Un documento ilegible o con dígito de verificación incorrecto deja el pedido en
+`error` (`mapeo:documento_invalido`) sin llamar a Siigo. Sin documento, sigue saliendo a consumidor final.
+
+La creación automática del cliente **no está implementada**: Siigo exige tipo de persona, dirección con
+códigos DANE de la ciudad, responsabilidades fiscales y contacto, datos que el checkout no recoge; crearlo
+sin ellos sería a ciegas. Sin medir contra la API real: que el NIT vaya sin dígito de verificación y el código
+exacto de error cuando el cliente no existe.

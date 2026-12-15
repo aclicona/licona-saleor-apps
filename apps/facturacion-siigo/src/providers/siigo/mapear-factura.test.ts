@@ -67,8 +67,8 @@ describe('mapearFactura — pedido de consumidor final con envío', () => {
 describe('mapearFactura — cliente con documento, descuento, exento y sin envío', () => {
   const cuerpo = mapearFactura(fixture('pedido-con-documento-y-descuento'), CATALOGO, NOCHE_BOGOTA)
 
-  it('cliente identificado (recortado) con sucursal 0, sin person_type', () => {
-    expect(cuerpo.customer).toEqual({ identification: '1020304050', branch_office: 0 })
+  it('cliente identificado (NIT sin DV) con sucursal 0, sin person_type', () => {
+    expect(cuerpo.customer).toEqual({ identification: '900123456', branch_office: 0 })
   })
 
   it('descuento como valor de la línea y sin ítem de envío', () => {
@@ -183,5 +183,41 @@ describe('fechaBogota', () => {
     ['2026-01-01T03:00:00Z', '2025-12-31'],
   ])('%s → %s', (iso, dia) => {
     expect(fechaBogota(new Date(iso))).toBe(dia)
+  })
+})
+
+describe('mapearFactura — documento del cliente (B-3204)', () => {
+  const conCliente = (documentoCrudo: string | null): PedidoParaFacturar => ({
+    ...fixture('pedido-consumidor-final'),
+    cliente: documentoCrudo === null ? null : { documentoCrudo },
+  })
+  const j = (o: unknown) => JSON.stringify(o)
+
+  it('sin documento o con crudo vacío: consumidor final idéntico al de siempre', () => {
+    const esperado = mapearFactura(fixture('pedido-consumidor-final'), CATALOGO, NOCHE_BOGOTA)
+    expect(mapearFactura(conCliente(null), CATALOGO, NOCHE_BOGOTA)).toEqual(esperado)
+    expect(mapearFactura(conCliente('  '), CATALOGO, NOCHE_BOGOTA)).toEqual(esperado)
+    expect(esperado.customer).toEqual({ identification: IDENTIFICACION_CONSUMIDOR_FINAL, branch_office: 0, person_type: 'Person' })
+  })
+
+  it('CC válida: identification con el número', () => {
+    const c = mapearFactura(conCliente(j({ tipo: 'CC', numero: '1020304050' })), CATALOGO, NOCHE_BOGOTA)
+    expect(c.customer).toEqual({ identification: '1020304050', branch_office: 0 })
+  })
+
+  it('NIT válido: la base sin DV', () => {
+    const c = mapearFactura(conCliente(j({ tipo: 'NIT', numero: '900123456', dv: '8' })), CATALOGO, NOCHE_BOGOTA)
+    expect(c.customer).toEqual({ identification: '900123456', branch_office: 0 })
+  })
+
+  it('NIT con DV inválido: documento_invalido sin el número en el mensaje', () => {
+    const e = errorDe(() => mapearFactura(conCliente(j({ tipo: 'NIT', numero: '900123456', dv: '1' })), CATALOGO, NOCHE_BOGOTA))
+    expect(e.codigo).toBe('documento_invalido' satisfies CodigoErrorMapeo)
+    expect(e.message).not.toContain('900123456')
+    expect(e.detalle).not.toContain('900123456')
+  })
+
+  it('ilegible: documento_invalido', () => {
+    expect(errorDe(() => mapearFactura(conCliente('no es json'), CATALOGO, NOCHE_BOGOTA)).codigo).toBe('documento_invalido')
   })
 })

@@ -1,3 +1,4 @@
+import { CLAVE_DOCUMENTO } from './documento-cliente.js'
 import { CLAVE_MARCA, type MarcaFacturacion } from './idempotencia.js'
 import type { ImporteBrutoNeto, LineaPedido, PedidoParaFacturar } from '../providers/siigo/mapear-factura.js'
 
@@ -49,6 +50,7 @@ export const QUERY_PEDIDO_PARA_FACTURAR = `query PedidoParaFacturar($id: ID!) {
       totalPrice { gross { amount } net { amount } }
     }
     marca: privateMetafield(key: "${CLAVE_MARCA}")
+    documento: privateMetafield(key: "${CLAVE_DOCUMENTO}")
   }
 }`
 
@@ -108,6 +110,7 @@ interface RespuestaPedido {
       totalPrice: Bruto
     }>
     marca: string | null
+    documento?: string | null
   } | null
 }
 
@@ -182,9 +185,9 @@ function pedidoDe(o: NonNullable<RespuestaPedido['order']>): PedidoParaFacturar 
     lineas: o.lines.map(lineaDe),
     envio: importe(o.shippingPrice),
     total: Number(o.total.gross.amount),
-    // Documento del cliente: su fuente se decide en la parte 5. Hasta entonces,
-    // consumidor final (`mapear-factura.ts` lo resuelve con `cliente: null`).
-    cliente: null,
+    // «Factura a nombre de» (B-3204): privateMetafield `facturacion.documento`,
+    // copiado por Saleor del checkout. Vacío/ausente = consumidor final.
+    cliente: o.documento?.trim() ? { documentoCrudo: o.documento } : null,
   }
 }
 

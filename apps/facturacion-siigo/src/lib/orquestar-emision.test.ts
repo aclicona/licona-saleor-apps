@@ -30,7 +30,7 @@ function pedidoBase(): PedidoParaFacturar {
   const p = JSON.parse(
     readFileSync(new URL('../providers/siigo/fixtures/pedido-consumidor-final.json', import.meta.url), 'utf8'),
   ) as PedidoParaFacturar
-  return { ...p, cliente: { documento: '1020304050' } }
+  return { ...p, cliente: { documentoCrudo: JSON.stringify({ tipo: 'CC', numero: '1020304050' }) } }
 }
 
 /**
@@ -456,5 +456,32 @@ describe('orquestar emisión — logs sin datos personales', () => {
     expect(salida).not.toContain(pedido.lineas[0]!.nombre)
     expect(salida).not.toContain('items')
     expect(salida).not.toContain('FV-1-77')
+  })
+})
+
+describe('orquestar emisión — documento del cliente (B-3204)', () => {
+  const NIT_INVALIDO = '900123456'
+  const conDocumento = (documentoCrudo: string) => ({ ...pedidoBase(), cliente: { documentoCrudo } })
+
+  it('NIT con DV inválido: error mapeo:documento_invalido, sin Siigo y sin el número en ningún log', async () => {
+    const saleor = saleorDoble({ pedido: conDocumento(JSON.stringify({ tipo: 'NIT', numero: NIT_INVALIDO, dv: '1' })) })
+    const { orq, siigo } = montar(saleor)
+    const { log, todo } = logDoble()
+    const r = await orq.emitir(ORDER_ID, log)
+    expect(r).toEqual({ status: 200, cuerpo: { facturacion: 'error', motivo: 'mapeo:documento_invalido' } })
+    expect(siigo.crearFactura).not.toHaveBeenCalled()
+    expect(saleor.marcaActual()).toMatchObject({ marca: { estado: 'error', codigo: 'mapeo:documento_invalido' } })
+    expect(todo()).not.toContain(NIT_INVALIDO)
+    expect(JSON.stringify(saleor.escritas)).not.toContain(NIT_INVALIDO)
+  })
+
+  it('documento válido: factura a su nombre y el número no aparece en los logs', async () => {
+    const saleor = saleorDoble({ pedido: conDocumento(JSON.stringify({ tipo: 'NIT', numero: NIT_INVALIDO, dv: '8' })) })
+    const { orq, siigo } = montar(saleor)
+    const { log, todo } = logDoble()
+    const r = await orq.emitir(ORDER_ID, log)
+    expect(r.cuerpo.facturacion).toBe('emitida')
+    expect(siigo.crearFactura.mock.calls[0]![0].customer).toEqual({ identification: NIT_INVALIDO, branch_office: 0 })
+    expect(todo()).not.toContain(NIT_INVALIDO)
   })
 })
