@@ -1,5 +1,6 @@
 import { CLAVE_DOCUMENTO } from './documento-cliente.js'
-import { CLAVE_MARCA, type MarcaFacturacion } from './idempotencia.js'
+import { CLAVE_MARCA, CLAVE_NOTA_CREDITO, type MarcaFacturacion } from './idempotencia.js'
+import type { MarcaNotaCredito } from './nota-credito.js'
 import type { ImporteBrutoNeto, LineaPedido, PedidoParaFacturar } from '../providers/siigo/mapear-factura.js'
 
 /**
@@ -72,6 +73,35 @@ export const QUERY_PEDIDOS_PAGADOS = `query PedidosPagadosConMarca($first: Int!,
   }
 }`
 
+const CAMPOS_DEVOLUCION = `id
+    number
+    total { currency }
+    totalRefunded { amount }
+    marca: privateMetafield(key: "${CLAVE_MARCA}")
+    nota: privateMetafield(key: "${CLAVE_NOTA_CREDITO}")`
+
+/** Pedido con lo necesario para decidir el aviso de nota crédito (B-3205). Sin datos del comprador. */
+export const QUERY_PEDIDO_DEVOLUCION = `query PedidoDevuelto($id: ID!) {
+  order(id: $id) {
+    ${CAMPOS_DEVOLUCION}
+  }
+}`
+
+/** Lo mismo, por número de pedido (CLI `notas-credito`). */
+export const QUERY_PEDIDO_POR_NUMERO = `query PedidoPorNumero($where: OrderWhereInput) {
+  orders(first: 2, where: $where) {
+    edges { node { ${CAMPOS_DEVOLUCION} } }
+  }
+}`
+
+/** Pedidos del rango con su marca de nota crédito, para listar las pendientes (CLI). */
+export const QUERY_PEDIDOS_NOTA_CREDITO = `query PedidosConNotaCredito($first: Int!, $after: String, $where: OrderWhereInput) {
+  orders(first: $first, after: $after, where: $where) {
+    pageInfo { hasNextPage endCursor }
+    edges { node { id number nota: privateMetafield(key: "${CLAVE_NOTA_CREDITO}") } }
+  }
+}`
+
 export const TAMANO_PAGINA_SALEOR = 100
 /** Tope de páginas del listado: más allá se pide acotar el rango (`--desde`) en vez de truncar. */
 export const MAX_PAGINAS_SALEOR = 50
@@ -90,6 +120,48 @@ export interface PedidoConMarca {
   /** ISO-8601 de creación del pedido. */
   creado: string
   marcaCruda: string | null
+}
+
+interface NodoDevolucion {
+  id: string
+  number: string
+  total: { currency: string }
+  totalRefunded: { amount: number }
+  marca: string | null
+  nota: string | null
+}
+
+interface RespuestaDevolucion {
+  order: NodoDevolucion | null
+}
+
+interface RespuestaPorNumero {
+  orders: { edges: Array<{ node: NodoDevolucion }> } | null
+}
+
+interface RespuestaNotas {
+  orders: {
+    pageInfo: { hasNextPage: boolean; endCursor: string | null }
+    edges: Array<{ node: { id: string; number: string; nota: string | null } }>
+  } | null
+}
+
+/** Pedido con devolución (B-3205). */
+export interface PedidoDevolucion {
+  id: string
+  numero: string
+  moneda: string
+  /** Total devuelto del pedido (`totalRefunded`), acumulado de todas las transacciones. */
+  totalDevuelto: number
+  marcaCruda: string | null
+  notaCruda: string | null
+}
+
+/** Pedido con su marca de nota crédito cruda (listado del CLI). */
+export interface PedidoConNota {
+  id: string
+  numero: string
+  notaCruda: string | null
 }
 
 interface Bruto { gross: { amount: number }; net: { amount: number } }
@@ -145,6 +217,29 @@ export interface ClienteSaleorReconciliacion extends ClienteSaleor {
   listarPedidosPagados(desde: Date): Promise<PedidoConMarca[]>
 }
 
+/** Lo que necesita el aviso de nota crédito (B-3205). */
+export interface ClienteSaleorNotaCredito {
+  /** Pedido con su total devuelto y marcas, o `null` si no existe. */
+  leerPedidoDevolucion(orderId: string): Promise<PedidoDevolucion | null>
+  /** Escribe `privateMetadata[facturacion.siigo.nota_credito]`. */
+  escribirNotaCredito(orderId: string, nota: MarcaNotaCredito): Promise<void>
+  /** Pedido por su número; `null` si no existe. */
+  buscarPedidoPorNumero(numero: number): Promise<PedidoDevolucion | null>
+  /** Pedidos creados desde `desde` (cualquier estado de pago) con su marca de nota crédito. */
+  listarPedidosConNota(desde: Date): Promise<PedidoConNota[]>
+}
+
+function devolucionDe(n: NodoDevolucion): PedidoDevolucion {
+  return {
+    id: n.id,
+    numero: n.number,
+    moneda: n.total.currency,
+    totalDevuelto: Number(n.totalRefunded.amount),
+    marcaCruda: n.marca ?? null,
+    notaCruda: n.nota ?? null,
+  }
+}
+
 /** Ruido de coma flotante fuera: los importes de Saleor son `Float`. */
 function centavos(v: number): number {
   return Math.round(v * 100) / 100
@@ -197,7 +292,7 @@ function codigosGraphql(errores: unknown[]): string[] {
     .filter((c): c is string => typeof c === 'string')
 }
 
-export function crearClienteSaleor(opciones: OpcionesClienteSaleor): ClienteSaleorReconciliacion {
+export function crearClienteSaleor(opciones: OpcionesClienteSaleor): ClienteSaleorReconciliacion & ClienteSaleorNotaCredito {
   const hacerFetch = opciones.fetch ?? globalThis.fetch
   const timeoutMs = opciones.timeoutMs ?? TIMEOUT_SALEOR_MS
 
@@ -262,6 +357,45 @@ export function crearClienteSaleor(opciones: OpcionesClienteSaleor): ClienteSale
       }
     },
 
+    async leerPedidoDevolucion(orderId) {
+      const data = await ejecutar<RespuestaDevolucion>(QUERY_PEDIDO_DEVOLUCION, { id: orderId })
+      return data.order ? devolucionDe(data.order) : null
+    },
+
+    async escribirNotaCredito(orderId, nota) {
+      const data = await ejecutar<RespuestaMarca>(MUTACION_ESCRIBIR_MARCA, {
+        id: orderId,
+        input: [{ key: CLAVE_NOTA_CREDITO, value: JSON.stringify(nota) }],
+      })
+      const resultado = data.updatePrivateMetadata
+      if (!resultado) throw new ErrorSaleor('respuesta', 'updatePrivateMetadata devolvió null')
+      if (resultado.errors.length > 0) {
+        throw new ErrorSaleor('mutacion', 'no se pudo escribir la marca de nota crédito', undefined, resultado.errors.map((e) => e.code))
+      }
+    },
+
+    async buscarPedidoPorNumero(numero) {
+      const data = await ejecutar<RespuestaPorNumero>(QUERY_PEDIDO_POR_NUMERO, { where: { number: { eq: numero } } })
+      const nodos = data.orders?.edges ?? []
+      if (nodos.length > 1) throw new ErrorSaleor('respuesta', 'más de un pedido con ese número')
+      return nodos[0] ? devolucionDe(nodos[0].node) : null
+    },
+
+    async listarPedidosConNota(desde) {
+      const where = { createdAt: { gte: desde.toISOString() } }
+      const pedidos: PedidoConNota[] = []
+      let after: string | null = null
+      for (let pagina = 0; pagina < MAX_PAGINAS_SALEOR; pagina++) {
+        const data: RespuestaNotas = await ejecutar<RespuestaNotas>(QUERY_PEDIDOS_NOTA_CREDITO, { first: TAMANO_PAGINA_SALEOR, after, where })
+        if (!data.orders) throw new ErrorSaleor('respuesta', 'orders devolvió null')
+        for (const { node } of data.orders.edges) pedidos.push({ id: node.id, numero: node.number, notaCruda: node.nota ?? null })
+        if (!data.orders.pageInfo.hasNextPage) return pedidos
+        if (!data.orders.pageInfo.endCursor) throw new ErrorSaleor('respuesta', 'hasNextPage sin endCursor')
+        after = data.orders.pageInfo.endCursor
+      }
+      throw new ErrorSaleor('respuesta', `más de ${MAX_PAGINAS_SALEOR} páginas de pedidos: acotar el rango con --desde`)
+    },
+
     async listarPedidosPagados(desde) {
       const where = { chargeStatus: { oneOf: ['FULL', 'OVERCHARGED'] }, createdAt: { gte: desde.toISOString() } }
       const pedidos: PedidoConMarca[] = []
@@ -285,7 +419,7 @@ export function crearClienteSaleor(opciones: OpcionesClienteSaleor): ClienteSale
 export function clienteSaleorDesdeEntorno(
   env: NodeJS.ProcessEnv = process.env,
   extra: Pick<OpcionesClienteSaleor, 'fetch' | 'timeoutMs'> = {},
-): ClienteSaleorReconciliacion {
+): ClienteSaleorReconciliacion & ClienteSaleorNotaCredito {
   const apiUrl = env.SALEOR_API_URL?.trim()
   const token = env.SALEOR_APP_TOKEN?.trim()
   if (!apiUrl || !token) throw new Error('SALEOR_API_URL o SALEOR_APP_TOKEN no están configuradas')

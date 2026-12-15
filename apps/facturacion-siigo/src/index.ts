@@ -1,8 +1,9 @@
 import Fastify, { type FastifyRequest } from 'fastify'
 import { comprobarDerivaDesdeManifiesto } from '@licona/webhook-utils'
 import { ErrorDeConfiguracion, cargarConfig, type ConfigFacturacion } from './config.js'
-import { RUTA_WEBHOOK_ORDER_FULLY_PAID, construirManifiesto } from './manifest.js'
+import { RUTA_WEBHOOK_ORDER_FULLY_PAID, RUTA_WEBHOOK_ORDER_REFUNDED, construirManifiesto } from './manifest.js'
 import { crearManejadorOrderFullyPaid } from './webhooks/order-fully-paid.js'
+import { crearManejadorOrderRefunded } from './webhooks/order-refunded.js'
 import { manejadorListo, manejadorRegistro, manejadorSalud, seguimientoDeriva } from './lib/registro.js'
 import { avisoNivelLogInvalido, opcionesServidor } from './lib/logging.js'
 
@@ -57,6 +58,9 @@ app.get('/api/health', manejadorSalud)
 app.get('/api/health/ready', manejadorListo)
 
 app.post(RUTA_WEBHOOK_ORDER_FULLY_PAID, crearManejadorOrderFullyPaid(config))
+
+// Aviso de nota crédito pendiente (B-3205); no depende de FACTURACION_ACTIVA.
+app.post(RUTA_WEBHOOK_ORDER_REFUNDED, crearManejadorOrderRefunded())
 
 const PORT = parseInt(process.env.PORT ?? '3003', 10)
 app.listen({ port: PORT, host: '0.0.0.0' }, (err) => {

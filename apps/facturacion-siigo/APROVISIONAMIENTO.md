@@ -156,6 +156,38 @@ Cómo hacerlo, en este orden:
 - **Apagado total:** quitar el despliegue del servicio en Railway. Saleor reintentará los avisos un rato
   y luego desistirá.
 
+## 8. Notas crédito: la tienda avisa, tú las haces (B-3205)
+
+Decisión de B-2818 punto 5: las notas crédito las haces tú a mano en Siigo; la App **no emite nada**, solo avisa.
+
+- **Qué detecta:** un pedido con marca `facturacion.siigo` = `emitida` que recibe una devolución. Saleor dispara
+  `ORDER_REFUNDED` cada vez que sube lo devuelto de una transacción: reembolso de Wompi/Mercado Pago
+  (`REFUND_SUCCESS`) o devolución manual con `transactionCreate`/`transactionUpdate` + `amountRefunded`. La App
+  se suscribe a ese evento (segundo webhook del manifiesto) y lee `totalRefunded` del pedido. Funciona aunque
+  `FACTURACION_ACTIVA` esté apagada (solo necesita Saleor).
+- **Cómo avisa (canal):** una línea de log de `app-facturacion` con el literal «revisión humana» (el mismo
+  canal que usa el resto del repo, ver `apps/wompi/docs/conciliacion.md` → B-1090), con número de pedido,
+  nombre de la factura de Siigo, importe devuelto, total devuelto, moneda y fecha. Sin datos del comprador.
+  No hay correo ni infraestructura nueva. **Pendiente fuera de este repo:** que el vigilante
+  (`scripts/railway-seguro/revision_humana_wompi.py`, repo raíz de ecommerce) también lea los logs de
+  `app-facturacion`; hoy solo lee `app-wompi`. Mientras tanto la fuente de verdad es la marca del pedido y
+  el comando de abajo.
+- **Marca anti-repetición:** `privateMetadata["facturacion.siigo.nota_credito"]` = JSON
+  `{estado: "pendiente_manual" | "hecha", importeAvisado, moneda, avisadoEn, hechaEn?}`. Una reentrega del
+  mismo evento no vuelve a avisar. Si luego hay **otra** devolución (el total devuelto supera `importeAvisado`),
+  avisa de nuevo por la diferencia y la marca vuelve a `pendiente_manual`: cada devolución es una nota crédito.
+- **Ver y cerrar las pendientes:**
+
+  ```sh
+  railway ssh -s app-facturacion -- node dist/scripts/notas-credito.js              # lista (no cambia nada)
+  railway ssh -s app-facturacion -- node dist/scripts/notas-credito.js --hecha 1234 # la marca como hecha
+  ```
+  (`--desde aaaa-mm-dd` cambia el rango de la lista; por defecto 90 días.)
+- **Límites conocidos:** una devolución sobre un pedido cuya factura aún no está `emitida` (en curso, pendiente,
+  error) no avisa, y al emitirse la factura después tampoco; en ese caso el reembolso ya era previo a la
+  factura y hay que revisarlo a mano. Al desplegar este cambio hay que **actualizar la App en Saleor**
+  (el manifiesto lleva un webhook nuevo); el aviso de deriva (B-406) lo grita en el log si no se hace.
+
 ## Pendientes conocidos
 
 - **(LOW) Sin apagado ordenado.** Cuando Railway despliega una versión nueva detiene la anterior sin

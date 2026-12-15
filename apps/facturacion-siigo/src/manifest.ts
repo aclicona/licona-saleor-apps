@@ -12,13 +12,16 @@
  */
 export const RUTA_WEBHOOK_ORDER_FULLY_PAID = '/api/webhooks/order-fully-paid'
 
+/** Aviso de nota crédito pendiente cuando un pedido facturado recibe una devolución (B-3205). */
+export const RUTA_WEBHOOK_ORDER_REFUNDED = '/api/webhooks/order-refunded'
+
 export function construirManifiesto(APP_URL: string) {
   return {
     id: 'app.licona.facturacion-siigo',
     version: '0.1.0',
     name: 'Facturación electrónica (Siigo)',
     about: 'Emite la factura electrónica DIAN en Siigo cuando un pedido queda pagado',
-    // MANAGE_ORDERS: recibir ORDER_FULLY_PAID y (parte 3) leer el pedido y
+    // MANAGE_ORDERS: recibir ORDER_FULLY_PAID / ORDER_REFUNDED y (parte 3) leer el pedido y
     // escribir la marca de idempotencia en su privateMetadata.
     permissions: ['MANAGE_ORDERS'],
     appUrl: APP_URL,
@@ -32,6 +35,21 @@ export function construirManifiesto(APP_URL: string) {
         query: `subscription {
   event {
     ... on OrderFullyPaid {
+      order {
+        id
+      }
+    }
+  }
+}`,
+      },
+      {
+        name: 'Aviso de nota crédito al devolver un pedido facturado',
+        asyncEvents: ['ORDER_REFUNDED'],
+        isActive: true,
+        targetUrl: `${APP_URL}${RUTA_WEBHOOK_ORDER_REFUNDED}`,
+        query: `subscription {
+  event {
+    ... on OrderRefunded {
       order {
         id
       }

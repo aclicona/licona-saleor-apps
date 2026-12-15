@@ -11,6 +11,7 @@
     "lint": "eslint .",
     "typecheck": "pnpm --filter @licona/webhook-utils build && tsc --noEmit",
     "reconciliar": "node --import tsx/esm src/scripts/reconciliar.ts",
+    "notas-credito": "node --import tsx/esm src/scripts/notas-credito.ts",
     "catalogos-siigo": "node --import tsx/esm src/scripts/catalogos-siigo.ts"
   },
   "dependencies": {

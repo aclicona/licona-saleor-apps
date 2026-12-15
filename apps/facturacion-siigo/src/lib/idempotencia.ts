@@ -20,6 +20,9 @@
 
 export const CLAVE_MARCA = 'facturacion.siigo'
 
+/** Marca del aviso de nota crédito pendiente (B-3205); ver `nota-credito.ts`. Vive aquí para no hacer un import circular. */
+export const CLAVE_NOTA_CREDITO = 'facturacion.siigo.nota_credito'
+
 export const ESTADOS = ['en_curso', 'emitida', 'pendiente', 'error', 'revision_humana'] as const
 export type EstadoFacturacion = (typeof ESTADOS)[number]
 
