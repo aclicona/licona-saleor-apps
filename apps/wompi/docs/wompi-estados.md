@@ -365,55 +365,110 @@ el camino no final de B-1071. El campo `card_type` no está verificado contra un
   saneado a `[A-Z0-9_]`, máximo 30): «Wompi no reembolsa por API los pagos con {medio}: solo los de tarjeta de
   crédito. No se pidió nada a Wompi ni se movió dinero. Devuelve el dinero al comprador por transferencia y
   regístralo en el pedido como devolución manual.»
-- 422 con `messages.transaction_id` («la transacción no está aprobada»). El texto nombra el medio de la consulta
-  previa (`tarjeta de crédito Mastercard`; la marca solo si la respuesta traía `extra.brand`; si el medio es
-  desconocido se omite) y depende de `disbursement`:
-  - crédito **no liquidado** (`disbursement` nulo): «Wompi rechazó el reembolso de este pago con {medio}: aún no está
-    liquidado por Wompi (puede tardar hasta 3 días hábiles desde la compra). Reintenta más adelante. Esta solicitud no
-    movió dinero. Texto de Wompi: {motivo}»
-  - **liquidado** (prueba real del 2026-12-09: crédito, desembolsado, 15 días después y aun así 422): «Wompi no
-    aceptó el reembolso de este pago con {medio}, aunque ya está liquidado. Gestiónalo con el soporte de Wompi o
-    devuelve el dinero por fuera y regístralo en el pedido. Esta solicitud no movió dinero. Texto de Wompi: {motivo}»
-    (nunca «reintenta» ni «3 días hábiles»).
-  - Si el medio no es crédito confirmado (tarjeta sin `card_type`, consulta fallida) se añade, antes de «Esta
-    solicitud no movió dinero»: «Si se pagó con tarjeta débito, Wompi no lo reembolsa: confírmalo en el panel de
-    Wompi antes de devolver a mano.»
+- 422 con `messages.transaction_id` («la transacción no está aprobada», B-3445). Wompi aún no tiene activas las
+  devoluciones automáticas a tarjeta de crédito, así que este 422 ya no se presenta como «espera y reintenta»: el
+  mensaje manda al operador al soporte de Wompi, liquidado o no (`disbursement` ya no cambia el texto; solo se
+  loguea). `{psp}` es el `pspReference` del pago, saneado a `[A-Za-z0-9_-]` y máximo 64; sin él, «el id de
+  transacción del pago».
+  - Crédito confirmado: «Wompi aún no tiene activas las devoluciones automáticas a tarjeta de crédito: esta
+    solicitud no movió dinero. Pide la devolución al soporte de Wompi con el id de transacción {psp} (WhatsApp
+    +57 322 280 4391 o su formulario de soporte, días hábiles de 8 a.m. a 5 p.m.). El dinero llega hasta 15 días
+    hábiles después de que Wompi confirme. Cuando confirme, regístrala en el pedido como devolución manual. Texto de
+    Wompi: {motivo}»
+  - Medio no confirmado como crédito (tarjeta sin `card_type`, consulta fallida, sin consulta): «Wompi rechazó el
+    reembolso y esta solicitud no movió dinero. Si se pagó con tarjeta de crédito, Wompi aún no tiene activas las
+    devoluciones automáticas: pide la devolución a su soporte con el id de transacción {psp} (WhatsApp +57 322 280
+    4391 o su formulario, días hábiles de 8 a.m. a 5 p.m.; hasta 15 días hábiles) y regístrala luego en el pedido. Si
+    fue con tarjeta débito, devuelve por transferencia; confírmalo antes en el panel de Wompi. Texto de Wompi: {motivo}»
+  - Nunca aparecen «aunque ya está liquidado», «Reintenta» ni «3 días hábiles». La App sigue llamando a
+    `/v1/refunds` (sin interruptor): si Wompi activa las devoluciones, el reembolso volverá a funcionar solo.
 - 422 con `messages.amount_in_cents`: «Wompi rechazó el reembolso por el importe: supera lo que queda por reembolsar
   o ya hay un reembolso en curso para este pago. Esta solicitud no movió dinero. Antes de devolver a mano, revisa en
   el panel de Wompi si este pago ya tiene un reembolso. Texto de Wompi: {motivo}»
 - Otros 4xx: «Wompi rechazó la solicitud de reembolso», seguido de `error.messages` o `error.reason` si vienen.
 
 El 422 se clasifica por la clave de `messages`, nunca por el texto. `{motivo}` se acota a 200 caracteres y el
-mensaje completo a 512.
+mensaje completo a 512: si no cabe, se recorta solo la cola «Texto de Wompi», nunca la instrucción.
+
+### Devolución por soporte de Wompi (B-3445)
+
+**Cuándo aplica.** Solo pagos con **tarjeta de crédito**: Wompi aún no tiene activas las devoluciones automáticas,
+así que al pulsar Refund la App recibe un rechazo y el mensaje te manda aquí. Débito, PSE, Nequi y Botón Bancolombia
+siguen por transferencia al comprador (B-2686, ver abajo).
+
+**Cómo se pide.**
+
+1. Escribe al soporte de Wompi: WhatsApp +57 322 280 4391 o su formulario de soporte, en días hábiles de 8 a.m. a 5 p.m.
+2. Datos que hay que enviar: el **id de transacción** (es el `pspReference` del pago en Saleor; el mensaje de rechazo
+   ya lo trae), el **importe**, la **fecha de la compra** y el **nombre del comercio**.
+3. Devoluciones parciales: **pendiente de preguntar en la primera solicitud real** si Wompi las acepta.
+4. Plazo: el dinero llega **hasta 15 días hábiles** después de que Wompi confirme la devolución.
+5. **No vuelvas a pulsar Refund en ese pedido** mientras tanto: cada intento deja un reembolso fallido en el historial.
+
+**Consulta previa** (playground del Dashboard; sustituye `<nº>`):
+
+```graphql
+query {
+  order(number: "<nº>") {
+    number
+    totalCharged { amount }
+    totalRefunded { amount }
+    transactions {
+      id name pspReference
+      chargedAmount { amount }
+      refundedAmount { amount }
+      refundPendingAmount { amount }
+      events { type pspReference amount { amount } createdAt }
+    }
+  }
+}
+```
+
+**Cuándo registrar.** Solo cuando Wompi **confirmó** la devolución y se cumplen las tres condiciones:
+
+- ninguna transacción del pedido tiene un `pspReference` que empiece por `devolucion-manual-<nº>-` (si ya hay una,
+  esa devolución ya está registrada);
+- la transacción de Wompi no tiene ningún evento `REFUND_SUCCESS`;
+- su `refundPendingAmount` es 0. Si es mayor que 0 hay una solicitud abierta: **no registres** y escala a quien
+  mantiene la App.
+
+**Después de registrar**, repite la consulta: `totalRefunded` debe ser el anterior más el importe devuelto y
+`totalCharged` no debe cambiar. **La primera devolución real se revisa a mano.** Si Siigo avisa una segunda nota
+crédito «por la diferencia» sin que haya habido otra devolución, es señal de doble conteo: detente y escala.
+
+**Qué decirle al comprador:** que la devolución ya está pedida a su banco a través de Wompi y que el dinero llega hasta
+15 días hábiles después de la confirmación de Wompi; que no tiene que hacer nada.
 
 ### Registrar una devolución manual
 
-Es el flujo nativo de Saleor; la App no interviene.
+Es el flujo nativo de Saleor; la App no interviene. Un solo camino, el mismo para la devolución por soporte de Wompi
+y para la transferencia directa.
 
 Pasos previos obligatorios (Saleor no exige un `pspReference` único: ejecutar la mutación dos veces duplica el
 reembolso contable):
 
-1. Antes de transferir, revisar en el panel de Wompi que el pago no tenga ya un reembolso.
-2. Antes de ejecutar la mutación, comprobar en el pedido que no exista ya una transacción
+1. Antes de registrar, revisar en el panel de Wompi que el pago no tenga ya un reembolso.
+2. Antes de ejecutar la mutación, comprobar en el pedido (consulta de arriba) que no exista ya una transacción
    `devolucion-manual-<nº pedido>-…` (con cualquier fecha).
 
-Después de hacer la transferencia al comprador, un operador
-staff con el permiso `HANDLE_PAYMENTS` ejecuta en el playground del Dashboard (sustituyendo los `<…>`;
-`<importe>` es un número sin comillas):
+Cuando el dinero ya se devolvió (Wompi confirmó o se hizo la transferencia), un operador staff con el permiso
+`HANDLE_PAYMENTS` ejecuta en el playground del Dashboard (sustituyendo los `<…>`; `<importe>` es un número sin
+comillas; `<AAAAMMDD>` la fecha del registro, y si hay dos devoluciones el mismo día se añade `-2` al final del
+`pspReference`):
 
 ```graphql
 mutation {
   transactionCreate(
     id: "<ID global del pedido>"
     transaction: {
-      name: "Devolución manual por transferencia"
+      name: "Devolución por soporte de Wompi"
       pspReference: "devolucion-manual-<nº pedido>-<AAAAMMDD>"
       amountRefunded: { amount: <importe>, currency: "COP" }
       availableActions: []
     }
     transactionEvent: {
       pspReference: "devolucion-manual-<nº pedido>-<AAAAMMDD>"
-      message: "Devuelto por transferencia el <fecha>. Pago original Wompi <psp>."
+      message: "Devuelto por soporte de Wompi, confirmado el <fecha>. Pago original Wompi <psp>."
     }
   ) {
     transaction { id refundedAmount { amount } }
@@ -422,14 +477,18 @@ mutation {
 }
 ```
 
+(Si la devolución fue por transferencia directa, el `name` y el `message` pueden decir «transferencia» en vez de
+«soporte de Wompi»; el `pspReference` no cambia.)
+
 Limitaciones:
 
 - El pedido muestra «Reembolsado» en una **transacción aparte** y sigue figurando como cobrado en total.
   Andrés decidió el 2026-11-30 (B-2688) que se anote así y descartó descontarlo del cobro: no requiere desarrollo.
 - La transacción de Wompi queda intacta (con el intento de reembolso fallido en su historial).
-- La firma de la mutación se comprobó contra el esquema del fork (`stable/3.23`); **no se ha probado contra un
-  Saleor en marcha**.
-- No usar `transactionEventReport`: Saleor no lo permite a un usuario staff sobre una transacción de una App.
+- La mutación se probó contra un Saleor en marcha el 2026-12-15, en el pedido nº 4.
+- **No usar `transactionEventReport`**: (1) Saleor no lo permite a un usuario staff sobre una transacción de una App;
+  (2) un `REFUND_SUCCESS` sobre la transacción de Wompi resta de lo cobrado (decisión B-2688), y si después llegara un
+  `VOIDED` (`CHARGE_FAILURE`) el cobrado quedaría **negativo**.
 
 ## Webhook entrante: contraste con la API de Wompi y frescura (B-1900)
 

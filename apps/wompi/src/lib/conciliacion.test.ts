@@ -425,3 +425,41 @@ describe('conciliarTransaccionesWompi — paso de huérfanas sin cobro (B-2804)'
     expect(r.huerfanas).toBeUndefined()
   })
 })
+
+describe('conciliarTransaccionesWompi — devolución por soporte de Wompi (B-3445)', () => {
+  it('APPROVED con refunds[] + refundPendingAmount 0 + par fallido: queda yaReportada, sin candidatas ni revisión humana', async () => {
+    const fallido = 'wompi-1:reembolso-fallido:0b9d3a52-6f4e-4c1a-9a7e-2f1d8c3b5e10'
+    const evento = (type: string) => ({ type, pspReference: fallido, createdAt: '2026-10-01T10:00:00Z', amount: 120000 })
+    const getRefund = vi.fn()
+    const getTransaction = vi.fn()
+    const reembolsos = {
+      saleorLector: {
+        listarTransaccionesConSolicitud: vi.fn().mockResolvedValue([
+          { id: 'T', cancelPendingAmount: 0, refundPendingAmount: 0, events: [evento('REFUND_REQUEST'), evento('REFUND_FAILURE')] },
+        ]),
+      },
+      politica: politicaReembolsos({ getRefund, getTransaction }),
+    }
+    const s = saleor({ alreadyProcessed: true })
+    const log = crearLog()
+    const conRefunds = { ...txn(), refunds: [{ id: 'r-soporte', status: 'APPROVED', amount_in_cents: 12000000 }] } as TransaccionConciliable
+    const r = await conciliarTransaccionesWompi({ wompi: fuente([conRefunds]), saleor: s, ventana: VENTANA, log, reembolsos })
+    expect(r).toMatchObject({ yaReportadas: 1, reportadas: 0 })
+    expect(r.reembolsos).toMatchObject({ candidatas: 0, sinDecidir: 0, errores: 0 })
+    expect(getRefund).not.toHaveBeenCalled()
+    expect(getTransaction).not.toHaveBeenCalled()
+    const tipos = vi.mocked(s.reportar).mock.calls.map(([p]) => p.type)
+    expect(tipos).toEqual(['CHARGE_SUCCESS'])
+    expect(log.error).not.toHaveBeenCalled()
+  })
+
+  it('un estado no documentado (REFUNDED, PARTIALLY_REFUNDED) cuenta como sinMapeo y no se reporta', async () => {
+    const s = saleor()
+    const r = await conciliarTransaccionesWompi({
+      wompi: fuente([txn({ id: 'a', status: 'REFUNDED' }), txn({ id: 'b', status: 'PARTIALLY_REFUNDED' })]),
+      saleor: s, ventana: VENTANA, log: crearLog(),
+    })
+    expect(r.sinMapeo).toBe(2)
+    expect(s.reportar).not.toHaveBeenCalled()
+  })
+})

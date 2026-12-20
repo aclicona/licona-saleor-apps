@@ -290,3 +290,22 @@ describe('refundsEmbebidos', () => {
     expect(refundsEmbebidos({ refunds: {} })).toEqual([])
   })
 })
+
+describe('devolución hecha por el soporte de Wompi y un sin-id abierto (B-3445)', () => {
+  const TRES_DIAS_MIN = 3 * 24 * 60
+
+  it('refunds[] APPROVED del mismo importe 3 días después: sin-decidir SIN_CANDIDATOS, nunca REFUND_SUCCESS', async () => {
+    const vencida = tx([ev({ createdAt: hace(61).toISOString() })])
+    const w = wompi({ refunds: [item(TRES_DIAS_MIN)] })
+    const { r, s } = await correr(vencida, w)
+    expect(r).toMatchObject({ sinDecidir: 1, cerradasExito: 0, cerradasFallo: 0 })
+    expect(cierres(s)).toEqual([])
+    expect(cierres(s)).not.toContain('REFUND_SUCCESS')
+  })
+
+  it.each([-1.9, 1.9])('el mismo reembolso a %s min del request (dentro de ±2 min) se casa y cierra', async (min) => {
+    const { r, s } = await correr(tx(), wompi({ refunds: [item(min)] }))
+    expect(r).toMatchObject({ cerradasExito: 1, sinDecidir: 0 })
+    expect(cierres(s)).toEqual(['REFUND_SUCCESS'])
+  })
+})

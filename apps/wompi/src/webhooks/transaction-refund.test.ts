@@ -73,20 +73,17 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-const NO_LIQUIDADO = 'aún no está liquidado por Wompi (puede tardar hasta 3 días hábiles desde la compra). Reintenta más adelante.'
-const DEBITO = 'Si se pagó con tarjeta débito, Wompi no lo reembolsa: confírmalo en el panel de Wompi antes de devolver a mano.'
 const SIN_DINERO = 'Esta solicitud no movió dinero.'
-const GESTIONA = 'Gestiónalo con el soporte de Wompi o devuelve el dinero por fuera y regístralo en el pedido.'
-/** Crédito sin liquidar. */
-const M2A = (medio = 'tarjeta de crédito') =>
-  `Wompi rechazó el reembolso de este pago con ${medio}: ${NO_LIQUIDADO} ${SIN_DINERO} Texto de Wompi:`
-/** Crédito liquidado: Wompi no lo aceptó y no es cuestión de esperar. */
-const M2L = (medio = 'tarjeta de crédito') =>
-  `Wompi no aceptó el reembolso de este pago con ${medio}, aunque ya está liquidado. ${GESTIONA} ${SIN_DINERO} Texto de Wompi:`
-/** Tarjeta de tipo desconocido, sin liquidar. */
-const M2B = `Wompi rechazó el reembolso de este pago con tarjeta: ${NO_LIQUIDADO} ${DEBITO} ${SIN_DINERO} Texto de Wompi:`
-/** Medio desconocido (consulta fallida), sin liquidar. */
-const M2D = `Wompi rechazó el reembolso del pago: ${NO_LIQUIDADO} ${DEBITO} ${SIN_DINERO} Texto de Wompi:`
+/** Crédito confirmado (liquidado o no): devolución por el soporte de Wompi (B-3445). */
+const M2C = `Wompi aún no tiene activas las devoluciones automáticas a tarjeta de crédito: esta solicitud no movió dinero. Pide la devolución al soporte de Wompi con el id de transacción ${PSP} (WhatsApp +57 322 280 4391 o su formulario de soporte, días hábiles de 8 a.m. a 5 p.m.). El dinero llega hasta 15 días hábiles después de que Wompi confirme. Cuando confirme, regístrala en el pedido como devolución manual. Texto de Wompi:`
+/** Medio no confirmado como crédito (tarjeta sin card_type, consulta fallida). */
+const M2D = `Wompi rechazó el reembolso y esta solicitud no movió dinero. Si se pagó con tarjeta de crédito, Wompi aún no tiene activas las devoluciones automáticas: pide la devolución a su soporte con el id de transacción ${PSP} (WhatsApp +57 322 280 4391 o su formulario, días hábiles de 8 a.m. a 5 p.m.; hasta 15 días hábiles) y regístrala luego en el pedido. Si fue con tarjeta débito, devuelve por transferencia; confírmalo antes en el panel de Wompi. Texto de Wompi:`
+/** La variante de desconocido es larga: el tope de 512 recorta la cola «Texto de Wompi», nunca la instrucción. */
+const expectM2D = (message: string) => {
+  expect(message.startsWith(`${M2D} transaction_id:`)).toBe(true)
+  expect(message.length).toBeLessThanOrEqual(512)
+}
+const SIN_RESTOS = /aunque ya está liquidado|Reintenta|3 días hábiles/
 const M3 =
   'Wompi rechazó el reembolso por el importe: supera lo que queda por reembolsar o ya hay un reembolso en curso para este pago. Esta solicitud no movió dinero. Antes de devolver a mano, revisa en el panel de Wompi si este pago ya tiene un reembolso. Texto de Wompi:'
 const M1 = (medio: string) =>
@@ -200,7 +197,7 @@ describe('transactionRefundHandler — POST /refunds con sondeo (B-432)', () => 
       result: 'REFUND_FAILURE',
       amount: 3000,
       pspReference: FALLIDO,
-      message: `${M2A()} transaction_id: La transacción no está aprobada`,
+      message: `${M2C} transaction_id: La transacción no está aprobada`,
     })
     expect(JSON.stringify(payload)).not.toContain('secreto-interno')
   })
@@ -468,56 +465,52 @@ describe('transactionRefundHandler — 422 de Wompi traducido (B-2686)', () => {
     new WompiHttpError('x', 422, { error: { type: 'INPUT_VALIDATION_ERROR', messages } })
   const noAprobada = { transaction_id: ['La transacción no está aprobada'] }
 
-  it('transaction_id con crédito confirmado -> M2a', async () => {
+  it('transaction_id con crédito confirmado -> soporte de Wompi con el pspReference (B-3445)', async () => {
     refundTransaction.mockRejectedValue(rechazo422(noAprobada))
     const { payload } = await correr()
     expect(payload).toEqual({
       result: 'REFUND_FAILURE',
       amount: 3000,
       pspReference: FALLIDO,
-      message: `${M2A()} transaction_id: La transacción no está aprobada`,
+      message: `${M2C} transaction_id: La transacción no está aprobada`,
     })
+    expect(payload.message).toContain(`el id de transacción ${PSP} (`)
   })
 
-  it('transaction_id con crédito Mastercard ya liquidado -> dice medio y estado, sin «reintenta» (prueba real 2026-12-09)', async () => {
+  it('transaction_id con crédito Mastercard ya liquidado -> mismo texto que sin liquidar, sin «reintenta»', async () => {
     getTransaction.mockResolvedValue(
       txn({ payment_method: { extra: { card_type: 'CREDIT', brand: 'MASTERCARD' } }, disbursement: { id: 'd1' } }),
     )
     refundTransaction.mockRejectedValue(rechazo422(noAprobada))
     const { payload } = await correr()
-    expect(payload).toEqual({
-      result: 'REFUND_FAILURE',
-      amount: 3000,
-      pspReference: FALLIDO,
-      message: `${M2L('tarjeta de crédito Mastercard')} transaction_id: La transacción no está aprobada`,
-    })
-    expect(payload.message).not.toMatch(/Reintenta|3 días hábiles|débito/)
+    expect(payload).toMatchObject({ message: `${M2C} transaction_id: La transacción no está aprobada` })
+    expect(payload.message).not.toMatch(SIN_RESTOS)
   })
 
-  it('transaction_id con crédito Visa sin liquidar -> menciona la marca y los 3 días hábiles', async () => {
+  it('transaction_id con crédito Visa sin liquidar -> mismo texto, sin los 3 días hábiles', async () => {
     getTransaction.mockResolvedValue(txn({ payment_method: { extra: { card_type: 'CREDIT', brand: 'VISA' } } }))
     refundTransaction.mockRejectedValue(rechazo422(noAprobada))
     const { payload } = await correr()
-    expect(payload).toMatchObject({ message: `${M2A('tarjeta de crédito Visa')} transaction_id: La transacción no está aprobada` })
+    expect(payload).toMatchObject({ message: `${M2C} transaction_id: La transacción no está aprobada` })
+    expect(payload.message).not.toMatch(SIN_RESTOS)
   })
 
   it.each([
-    ['sin card_type (tarjeta)', () => getTransaction.mockResolvedValue(txn({ payment_method: {} })), M2B],
-    ['consulta fallida (medio desconocido)', () => getTransaction.mockRejectedValue(new WompiHttpError('Wompi 500', 500)), M2D],
-  ])('transaction_id %s -> conserva el aviso de débito', async (_n, preparar, esperado) => {
+    ['sin card_type (tarjeta)', () => getTransaction.mockResolvedValue(txn({ payment_method: {} }))],
+    ['consulta fallida (medio desconocido)', () => getTransaction.mockRejectedValue(new WompiHttpError('Wompi 500', 500))],
+  ])('transaction_id %s -> variante de desconocido (crédito por soporte, débito por transferencia)', async (_n, preparar) => {
     preparar()
     refundTransaction.mockRejectedValue(rechazo422(noAprobada))
     const { payload } = await correr()
-    expect(payload).toMatchObject({ message: `${esperado} transaction_id: La transacción no está aprobada` })
+    expectM2D(payload.message)
   })
 
-  it('transaction_id con medio desconocido pero liquidado -> no dice «aún no liquidado» y conserva el aviso de débito', async () => {
+  it('transaction_id con medio desconocido pero liquidado -> misma variante de desconocido, sin «aunque ya está liquidado»', async () => {
     getTransaction.mockResolvedValue(txn({ payment_method: {}, disbursement: { id: 'd1' } }))
     refundTransaction.mockRejectedValue(rechazo422(noAprobada))
     const { payload } = await correr()
-    expect(payload.message).toContain('aunque ya está liquidado')
-    expect(payload.message).toContain(DEBITO)
-    expect(payload.message).not.toMatch(/Reintenta|3 días hábiles/)
+    expectM2D(payload.message)
+    expect(payload.message).not.toMatch(SIN_RESTOS)
   })
 
   it('un débito no llega a Wompi: se corta antes con el mensaje del medio (no la traducción del 422)', async () => {
@@ -534,9 +527,9 @@ describe('transactionRefundHandler — 422 de Wompi traducido (B-2686)', () => {
   })
 
   it.each([
-    ['M2a', {}, 'transaction_id', M2A()],
-    ['M2l', { disbursement: { id: 'd1' } }, 'transaction_id', M2L()],
-    ['M2b', { payment_method: {} }, 'transaction_id', M2B],
+    ['M2c', {}, 'transaction_id', M2C],
+    ['M2c liquidado', { disbursement: { id: 'd1' } }, 'transaction_id', M2C],
+    ['M2d', { payment_method: {} }, 'transaction_id', M2D],
     ['M3', {}, 'amount_in_cents', M3],
   ])('%s con un texto de Wompi larguísimo: no pasa de 512 y las frases fijas no se cortan', async (_n, extra, campo, fijo) => {
     getTransaction.mockResolvedValue(txn(extra))

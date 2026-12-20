@@ -299,3 +299,20 @@ describe('seleccionarHuerfanas', () => {
     expect(seleccionarHuerfanas([conFallo], { appId: APP, ahora: AHORA, ttlMs: TTL_MS })).toHaveLength(1)
   })
 })
+
+describe('devolución manual por soporte de Wompi (B-3445)', () => {
+  it('la transacción de staff `devolucion-manual-<nº>-<fecha>` no es candidata a huérfana', () => {
+    const staff = { __typename: 'User', id: 'User:7' }
+    const manual = huerfana({
+      id: 'TransactionItem:manual',
+      pspReference: 'devolucion-manual-4-20261215',
+      createdBy: staff,
+      events: [
+        { type: 'REFUND_SUCCESS', pspReference: 'devolucion-manual-4-20261215', createdAt: hace(90), amount: 50000, createdBy: staff },
+      ],
+    })
+    const sinPspPropio = huerfana({ ...manual, pspReference: '' })
+    const opciones = { appId: APP, ahora: AHORA, ttlMs: TTL_MS }
+    expect(seleccionarHuerfanas([manual, sinPspPropio], opciones)).toEqual([])
+  })
+})

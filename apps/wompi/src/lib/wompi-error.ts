@@ -1,4 +1,4 @@
-import { descripcionMedio, type MedioConsultado } from './medio-reembolsable.js'
+import type { MedioConsultado } from './medio-reembolsable.js'
 
 /**
  * Respuesta HTTP no-2xx de Wompi. Lleva el `status` para que un handler pueda
@@ -83,42 +83,60 @@ export function motivoDeRechazo(error: unknown): string {
 /** Mensaje genérico hacia Saleor; en un 4xx se le añade el texto de Wompi (B-2524). El resto del error va solo al log. */
 const MENSAJE_RECHAZO = 'Wompi rechazó la solicitud de reembolso'
 
-const SI_ERA_DEBITO =
-  'Si se pagó con tarjeta débito, Wompi no lo reembolsa: confírmalo en el panel de Wompi antes de devolver a mano.'
 const POR_IMPORTE =
   'Wompi rechazó el reembolso por el importe: supera lo que queda por reembolsar o ya hay un reembolso en curso para este pago.'
-/** Wompi no rechaza por «no liquidado» a un pago ya desembolsado: el motivo es otro y lo resuelve su soporte. */
-const GESTIONA_CON_WOMPI =
-  'Gestiónalo con el soporte de Wompi o devuelve el dinero por fuera y regístralo en el pedido.'
 const SIN_DINERO = 'Esta solicitud no movió dinero.'
+const SIN_DINERO_MIN = 'esta solicitud no movió dinero.'
 const REVISA_ANTES = 'Antes de devolver a mano, revisa en el panel de Wompi si este pago ya tiene un reembolso.'
 /** Tope total del `message` hacia Saleor. */
 const MAX_MENSAJE = 512
 
 const MEDIO_DESCONOCIDO: MedioConsultado = { veredicto: 'desconocido', desembolsada: false }
 
-/** Rechazo por `transaction_id` («la transacción no está aprobada»): el texto depende del medio y de si Wompi ya liquidó. */
-function mensajeNoAprobada(consulta: MedioConsultado): string {
-  const medio = descripcionMedio(consulta)
-  const debito = consulta.veredicto === 'credito' ? '' : ` ${SI_ERA_DEBITO}`
-  if (consulta.desembolsada) {
-    const de = medio ? ` con ${medio}` : ''
-    return `Wompi no aceptó el reembolso de este pago${de}, aunque ya está liquidado. ${GESTIONA_CON_WOMPI}${debito} ${SIN_DINERO}`
+/** Soporte de Wompi para pedir una devolución a tarjeta de crédito (B-3445, caso 702256). */
+const CANAL_SOPORTE_WOMPI = 'WhatsApp +57 322 280 4391 o su formulario'
+const HORARIO_SOPORTE_WOMPI = 'días hábiles de 8 a.m. a 5 p.m.'
+const PLAZO_DEVOLUCION_WOMPI = 'hasta 15 días hábiles'
+const COLA_WOMPI = ' Texto de Wompi: '
+const MAX_PSP = 64
+
+/** `pspReference` saneado a [A-Za-z0-9_-] (dato externo que acaba en un mensaje); vacío -> frase genérica. */
+function idDeTransaccion(pspReference?: string): string {
+  const psp = (pspReference ?? '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, MAX_PSP)
+  return psp ? `el id de transacción ${psp}` : 'el id de transacción del pago'
+}
+
+/**
+ * Rechazo por `transaction_id`. Wompi aún no activa las devoluciones automáticas a tarjeta de crédito (B-3445): se
+ * pide al soporte, liquidado o no. Si el medio no está confirmado como crédito, se cubre también el débito.
+ */
+function mensajeNoAprobada(consulta: MedioConsultado, pspReference?: string): string {
+  const id = idDeTransaccion(pspReference)
+  if (consulta.veredicto === 'credito') {
+    return `Wompi aún no tiene activas las devoluciones automáticas a tarjeta de crédito: ${SIN_DINERO_MIN} Pide la devolución al soporte de Wompi con ${id} (${CANAL_SOPORTE_WOMPI} de soporte, ${HORARIO_SOPORTE_WOMPI}). El dinero llega ${PLAZO_DEVOLUCION_WOMPI} después de que Wompi confirme. Cuando confirme, regístrala en el pedido como devolución manual.`
   }
-  const de = medio ? ` de este pago con ${medio}` : ' del pago'
-  return `Wompi rechazó el reembolso${de}: aún no está liquidado por Wompi (puede tardar hasta 3 días hábiles desde la compra). Reintenta más adelante.${debito} ${SIN_DINERO}`
+  return `Wompi rechazó el reembolso y ${SIN_DINERO_MIN} Si se pagó con tarjeta de crédito, Wompi aún no tiene activas las devoluciones automáticas: pide la devolución a su soporte con ${id} (${CANAL_SOPORTE_WOMPI}, ${HORARIO_SOPORTE_WOMPI}; ${PLAZO_DEVOLUCION_WOMPI}) y regístrala luego en el pedido. Si fue con tarjeta débito, devuelve por transferencia; confírmalo antes en el panel de Wompi.`
+}
+
+/** Explicación + cola «Texto de Wompi»: el tope de 512 recorta solo el motivo, nunca la instrucción. */
+function conMotivo(explicacion: string, motivo: string): string {
+  const disponible = MAX_MENSAJE - explicacion.length - COLA_WOMPI.length
+  return disponible > 0 ? `${explicacion}${COLA_WOMPI}${acotar(motivo, disponible)}` : acotar(explicacion, MAX_MENSAJE)
 }
 
 /**
  * Motivo legible de un rechazo definitivo al crear un reembolso (B-2686). Como `esReferenciaDuplicada`, un 422 se
  * clasifica por la CLAVE de `error.messages`, nunca por el texto. `consulta`: lo que vio la consulta previa del
- * medio (crédito/desconocido, marca, liquidada o no); si no es crédito confirmado se avisa de que un débito no se reembolsa.
+ * medio; `pspReference`: id de la transacción de Wompi, para que el operador lo dé al soporte (B-3445).
  */
-export function mensajeDeRechazoReembolso(error: WompiHttpError, consulta: MedioConsultado = MEDIO_DESCONOCIDO): string {
+export function mensajeDeRechazoReembolso(
+  error: WompiHttpError,
+  consulta: MedioConsultado = MEDIO_DESCONOCIDO,
+  pspReference?: string,
+): string {
   const motivo = motivoDeRechazo(error)
   const mensajes = error.status === 422 ? mensajesDe(error) : {}
-  const traducido = (explicacion: string) => acotar(`${explicacion} Texto de Wompi: ${motivo}`, MAX_MENSAJE)
-  if (textosDe(mensajes.transaction_id).length > 0) return traducido(mensajeNoAprobada(consulta))
-  if (textosDe(mensajes.amount_in_cents).length > 0) return traducido(`${POR_IMPORTE} ${SIN_DINERO} ${REVISA_ANTES}`)
+  if (textosDe(mensajes.transaction_id).length > 0) return conMotivo(mensajeNoAprobada(consulta, pspReference), motivo)
+  if (textosDe(mensajes.amount_in_cents).length > 0) return conMotivo(`${POR_IMPORTE} ${SIN_DINERO} ${REVISA_ANTES}`, motivo)
   return motivo ? `${MENSAJE_RECHAZO}: ${motivo}` : MENSAJE_RECHAZO
 }

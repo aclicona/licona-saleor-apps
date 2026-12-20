@@ -142,6 +142,18 @@ describe('refund.updated — idempotencia y seguridad contra doble contabilizaci
     expect(reportMock).not.toHaveBeenCalled()
   })
 
+  it('devolución por soporte (B-3445): refund.updated APPROVED con id desconocido tras un par fallido no reporta nada', async () => {
+    const fallido = 'wompi-txn-1:reembolso-fallido:0b9d3a52-6f4e-4c1a-9a7e-2f1d8c3b5e10'
+    eventosMock.mockResolvedValue([
+      { type: 'CHARGE_SUCCESS', pspReference: 'wompi-txn-1', createdAt: '2026-11-20T10:00:00Z', amount: 50000 },
+      { ...REQUEST, pspReference: fallido },
+      { ...REQUEST, type: 'REFUND_FAILURE', pspReference: fallido },
+    ])
+    const { status } = await enviar('APPROVED')
+    expect(status).toBe(200)
+    expect(reportMock).not.toHaveBeenCalled()
+  })
+
   it('alreadyProcessed de Saleor es un camino sano (200)', async () => {
     reportMock.mockResolvedValue({ alreadyProcessed: true, transactionId: 'x', errors: [] })
     const { status } = await enviar('APPROVED')

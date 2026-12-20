@@ -570,6 +570,7 @@ describe('wompiIncomingHandler — camino feliz', () => {
 })
 
 describe('wompiIncomingHandler — secuencia APPROVED → VOIDED (B-411)', () => {
+  // B-3445: este mismo mapa cubre un VOIDED que llegue días después de una devolución hecha por el soporte de Wompi.
   it('reporta el void como CHARGE_FAILURE con el MISMO pspReference que el cobro aprobado', async () => {
     reportTransactionEventMock.mockResolvedValue(resultadoOk())
 
@@ -588,6 +589,62 @@ describe('wompiIncomingHandler — secuencia APPROVED → VOIDED (B-411)', () =>
     expect(anulado).toMatchObject({ type: 'CHARGE_FAILURE', pspReference: aprobado.pspReference })
     expect(anulado.transactionId).toBe(aprobado.transactionId)
   })
+})
+
+describe('wompiIncomingHandler — devolución hecha por el soporte de Wompi (B-3445)', () => {
+  const refundsAprobado = [{ id: 'r-soporte-1', status: 'APPROVED' }]
+
+  it('transaction.updated APPROVED con refunds[] aprobado sigue siendo solo CHARGE_SUCCESS (alreadyProcessed, ningún evento de reembolso)', async () => {
+    reportTransactionEventMock.mockResolvedValue(resultadoOk({ alreadyProcessed: true }))
+    const evento = eventoWompi({ status: 'APPROVED' })
+    ;(evento.data.transaction as Record<string, unknown>).refunds = refundsAprobado
+
+    const { req } = crearRequest({ evento })
+    const { reply, captura } = crearReply()
+    await wompiIncomingHandler(req, reply)
+
+    expect(captura.status).toBe(200)
+    expect(reportTransactionEventMock).toHaveBeenCalledTimes(1)
+    expect(reportTransactionEventMock).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'CHARGE_SUCCESS', pspReference: 'wompi-txn-12345' }),
+    )
+    const tipos = reportTransactionEventMock.mock.calls.map(([arg]) => (arg as { type: string }).type)
+    expect(tipos.some((t) => t.startsWith('REFUND_'))).toBe(false)
+  })
+
+  it('un VOIDED días después de la devolución se reporta como CHARGE_FAILURE con el mismo pspReference', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      reportTransactionEventMock.mockResolvedValue(resultadoOk())
+      for (const [status, dias] of [['APPROVED', 0], ['VOIDED', 3]] as const) {
+        vi.setSystemTime(new Date('2026-12-15T12:00:00Z').getTime() + dias * 86_400_000)
+        const evento = eventoWompi({ status })
+        ;(evento.data.transaction as Record<string, unknown>).refunds = refundsAprobado
+        const { req } = crearRequest({ evento })
+        const { reply, captura } = crearReply()
+        await wompiIncomingHandler(req, reply)
+        expect(captura.status).toBe(200)
+      }
+    } finally {
+      vi.useRealTimers()
+    }
+    const [aprobado, anulado] = reportTransactionEventMock.mock.calls.map(([arg]) => arg)
+    expect(aprobado).toMatchObject({ type: 'CHARGE_SUCCESS', pspReference: 'wompi-txn-12345' })
+    expect(anulado).toMatchObject({ type: 'CHARGE_FAILURE', pspReference: 'wompi-txn-12345' })
+  })
+
+  it.each(['REFUNDED', 'PARTIALLY_REFUNDED'])(
+    'el estado no documentado %s responde 200 con info y sin reportar a Saleor',
+    async (status) => {
+      const { req, log } = crearRequest({ evento: eventoWompi({ status }) })
+      const { reply, captura } = crearReply()
+      await wompiIncomingHandler(req, reply)
+
+      expect(captura.status).toBe(200)
+      expect(reportTransactionEventMock).not.toHaveBeenCalled()
+      expect(JSON.stringify(log.info.mock.calls)).toContain(status)
+    },
+  )
 })
 
 describe('wompiIncomingHandler — fallo tardío de otro intento con la misma reference (B-1916)', () => {

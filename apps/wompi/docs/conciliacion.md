@@ -75,6 +75,25 @@ opcional `reembolsos` (misma forma que `anulaciones`); un `errorApi` de anulacio
   nunca se consulta en Wompi ni cuenta como id conocido al casar sin id; un request abierto con él queda sin decidir
   (`REFERENCIA_FALLIDA`).
 
+### Devoluciones hechas por soporte de Wompi (B-3445)
+
+Cuando Wompi devuelve un pago a tarjeta de crédito por su soporte, el reembolso aparece en `refunds[]` de la
+transacción de Wompi **sin que Saleor haya pedido nada** (el intento por API quedó como `REFUND_REQUEST` +
+`REFUND_FAILURE` con psp `…:reembolso-fallido:<uuid>`). La conciliación **no debe** convertir ese reembolso en un
+`REFUND_SUCCESS`: el operador lo registra a mano como `devolucion-manual-<nº>-<fecha>` (ver `wompi-estados.md`) y
+contarlo otra vez lo duplicaría. Casos congelados por tests (si uno se pone rojo es un hallazgo, no se «arregla» el test):
+
+| | Situación | Resultado esperado | Test |
+|---|---|---|---|
+| a | `refund.updated` APPROVED con id que Saleor no conoce; la transacción solo tiene `CHARGE_SUCCESS` y el par fallido | 200, no reporta | `refund-updated.test.ts` |
+| b | `transaction.updated` APPROVED con `refunds:[{status:'APPROVED'}]` | Solo `CHARGE_SUCCESS` (`alreadyProcessed`); ningún evento de reembolso | `wompi-incoming.test.ts` |
+| c | `VOIDED` días después | `CHARGE_FAILURE` con el mismo psp | `wompi-incoming.test.ts` |
+| d | Estado no documentado `REFUNDED`/`PARTIALLY_REFUNDED` | 200 + info, sin reportar; en conciliación suma a `sinMapeo` | `wompi-incoming.test.ts`, `conciliacion.test.ts` |
+| e | Listado con APPROVED con `refunds[]`; Saleor con `refundPendingAmount` 0 y el par fallido | `yaReportadas: 1`, `reembolsos.candidatas: 0`, `sinDecidir: 0`, sin `getRefund`, sin INFO de revisión humana | `conciliacion.test.ts` |
+| f | `REFUND_REQUEST` sin-id abierto y `refunds[]` APPROVED del mismo importe 3 días después | `sin-decidir` `SIN_CANDIDATOS`; nunca `REFUND_SUCCESS` | `reembolso-sin-id.test.ts` |
+| g | Lo mismo dentro de ±2 min del request | Se casa y cierra | `reembolso-sin-id.test.ts` |
+| h | Transacción de staff con psp `devolucion-manual-4-20261215` | No es candidata a huérfana | `conciliacion-huerfanas.test.ts` |
+
 ### Aviso INFO en la transacción de Saleor (B-1098)
 
 Lo que el motor deja **sin decidir** (estado inesperado de Wompi, PENDING vencido, 404, y el caso «pendiente sin

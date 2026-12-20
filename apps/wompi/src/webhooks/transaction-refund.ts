@@ -173,7 +173,7 @@ export async function transactionRefundHandler(req: FastifyRequest, reply: Fasti
         result: 'REFUND_FAILURE',
         amount: action.amount,
         pspReference: referenciaReembolsoFallido(transaction.pspReference),
-        message: mensajeDeRechazoReembolso(error, medioConsultado),
+        message: mensajeDeRechazoReembolso(error, medioConsultado, transaction.pspReference),
       })
     }
     // B-1071: REFUND_FAILURE es final en Saleor. Un timeout, un fallo de red, un
