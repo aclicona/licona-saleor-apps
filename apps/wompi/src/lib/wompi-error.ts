@@ -93,7 +93,7 @@ const MAX_MENSAJE = 512
 
 const MEDIO_DESCONOCIDO: MedioConsultado = { veredicto: 'desconocido', desembolsada: false }
 
-/** Soporte de Wompi para pedir una devolución a tarjeta de crédito (B-3445, caso 702256). */
+/** Soporte de Wompi para pedir una devolución a tarjeta de crédito (B-3445, caso 727096). */
 const CANAL_SOPORTE_WOMPI = 'WhatsApp +57 322 280 4391 o su formulario'
 const HORARIO_SOPORTE_WOMPI = 'días hábiles de 8 a.m. a 5 p.m.'
 const PLAZO_DEVOLUCION_WOMPI = 'hasta 15 días hábiles'
